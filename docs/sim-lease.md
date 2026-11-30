@@ -203,8 +203,9 @@ guard lets it through when all of these hold:
   runs is named `node`, with symlinks resolved (on macOS, read with
   `/usr/sbin/lsof`; on Linux, from `/proc`), and its first argument is an
   absolute path that resolves to an existing regular file ending in
-  `/node_modules/@swmansion/argent/dist/tool-server.cjs` (read with `/bin/ps`
-  on macOS, split on spaces, so a path with spaces is not recognized);
+  `/node_modules/@swmansion/argent/dist/tool-server.cjs` (read with
+  `/usr/bin/pgrep -lf` on macOS, split on spaces, so a path with spaces is not
+  recognized);
 - exactly one lease is live, and it is running (not still booting: `sim-lease`
   is cleaning the sim then);
 - the call names that lease's UDID (any case; not its pool name), and the UDID

@@ -127,16 +127,22 @@ process_exe() {
   return 1
 }
 
-# process_script PID: the first argument of PID, an absolute path, with
-# its directories resolved. On macOS it is read from ps, split on spaces: a path with
-# spaces is not recognized.
+# process_script PID: the first argument of PID, an absolute path, with its
+# directories resolved. On macOS it is read from pgrep, split on spaces: a
+# path with spaces is not recognized.
 process_script() {
-  local pid=$1 script dir
+  local pid=$1 script dir line
   local -a argv=()
   if [[ -r /proc/$pid/cmdline ]]; then
     mapfile -d '' -t argv <"/proc/$pid/cmdline"
-  elif [[ -x /bin/ps ]]; then
-    read -r -a argv < <(/bin/ps -ww -o args= -p "$pid" 2>/dev/null) || return 1
+  elif [[ -x /usr/bin/pgrep ]]; then
+    # Not /bin/ps: it is setuid root, which some sandboxes do not run.
+    while IFS= read -r line; do
+      if [[ ${line%% *} == "$pid" ]]; then
+        read -r -a argv <<<"${line#* }"
+        break
+      fi
+    done < <(/usr/bin/pgrep -lf . 2>/dev/null)
   else
     return 1
   fi
