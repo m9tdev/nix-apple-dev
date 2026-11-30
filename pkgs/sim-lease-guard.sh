@@ -136,13 +136,14 @@ process_script() {
   if [[ -r /proc/$pid/cmdline ]]; then
     mapfile -d '' -t argv <"/proc/$pid/cmdline"
   elif [[ -x /usr/bin/pgrep ]]; then
-    # Not /bin/ps: it is setuid root, which some sandboxes do not run.
+    # Not /bin/ps: it is setuid root, which some sandboxes do not run. -a:
+    # pgrep leaves out its own ancestors otherwise, and PID is one of them.
     while IFS= read -r line; do
       if [[ ${line%% *} == "$pid" ]]; then
         read -r -a argv <<<"${line#* }"
         break
       fi
-    done < <(/usr/bin/pgrep -lf . 2>/dev/null)
+    done < <(/usr/bin/pgrep -alf . 2>/dev/null)
   else
     return 1
   fi
