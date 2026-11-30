@@ -202,12 +202,13 @@ guard lets it through when all of these hold:
 - the process that ran the shim is argent's daemon: the executable file it
   runs is named `node`, with symlinks resolved (on macOS, read with
   `/usr/sbin/lsof`; on Linux, from `/proc`), and its first argument is an
-  absolute path that resolves to an existing regular file ending in
+  absolute path to an existing regular file (not a symlink) whose directories
+  resolve to a path ending in
   `/node_modules/@swmansion/argent/dist/tool-server.cjs` (read with
   `/usr/bin/pgrep -alf` on macOS, split on spaces, so a path with spaces is not
   recognized);
-- exactly one lease is live, and it is running (not still booting: `sim-lease`
-  is cleaning the sim then);
+- exactly one lease is live, and it is running (not still booting or already
+  releasing: `sim-lease` is cleaning the sim then);
 - the call names that lease's UDID (any case; not its pool name), and the UDID
   is not protected (see below);
 - the subcommand is not `erase` or `delete`.
@@ -216,6 +217,11 @@ Everything else stays as above. With two or more live leases, every leased sim
 stays closed to the daemon: it serves no lease in particular, so the guard
 cannot tell which sim is its own, and another agent's sim must not be reachable
 through a stale UDID. Its calls are then refused and logged like any other.
+
+Each call let through is logged too, for audits: a `guard.log` line in the
+refusal format (time, lease token, PID and parent PID, command) with a fifth
+field, `allowed: argent daemon EXECUTABLE SCRIPT`. The release report counts
+only refusals.
 
 No environment variable is trusted to identify the daemon: any process can set
 one. The check goes by what the calling process runs, which a mistaken caller

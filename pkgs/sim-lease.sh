@@ -203,7 +203,8 @@ new_lease_token() {
 report_refusals() {
   local count
   [[ -n $CURRENT_TOKEN && -f $STATE_DIR/guard.log ]] || return 0
-  count=$(grep -cF -- "$CURRENT_TOKEN" "$STATE_DIR/guard.log" || true)
+  # Lines with a fifth field record calls the guard let through, not refusals.
+  count=$(grep -F -- "$CURRENT_TOKEN" "$STATE_DIR/guard.log" | grep -vcF -- $'\tallowed: ' || true)
   if [[ $count =~ ^[1-9][0-9]*$ ]]; then
     log "warning: refused $count simctl calls on this sim from outside the lease (see $STATE_DIR/guard.log)"
   fi
@@ -295,6 +296,8 @@ release_current() {
     if ! log "releasing $CURRENT_NAME ($CURRENT_UDID)"; then
       exec 1>/dev/null 2>&1
     fi
+    # The guard lets argent's daemon in only while the lease is running.
+    write_lease releasing
     if [[ $CURRENT_CLEANUP == stock ]]; then
       log "shutting down stock pool sim $CURRENT_UDID"
       assert_unprotected_udid "$CURRENT_UDID"

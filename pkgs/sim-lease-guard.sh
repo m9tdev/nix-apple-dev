@@ -32,6 +32,8 @@ LEASE_PIDS=()
 LEASE_TOKENS=()
 LEASE_STARTED=()
 LEASE_STATES=()
+ARGENT_EXE=
+ARGENT_SCRIPT=
 # Argent's daemon: node running this script of the installed package.
 ARGENT_DAEMON_SCRIPT='/node_modules/@swmansion/argent/dist/tool-server.cjs'
 
@@ -90,6 +92,15 @@ record_refusal() {
   printf -v now '%(%Y-%m-%dT%H:%M:%S%z)T' -1
   printf '%s\t%s\tpid=%s ppid=%s\t%s\n' "$now" "$token" "$$" "$PPID" "$command" \
     >>"$GUARD_STATE_DIR/guard.log" 2>/dev/null || true
+}
+
+# A call on a leased sim let through for argent's daemon, logged for audits:
+# the refusal format plus a fifth field (sim-lease counts only refusals).
+record_allowance() {
+  local token=$1 command=$2 now
+  printf -v now '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+  printf '%s\t%s\tpid=%s ppid=%s\t%s\tallowed: argent daemon %s %s\n' "$now" "$token" "$$" "$PPID" \
+    "$command" "$ARGENT_EXE" "$ARGENT_SCRIPT" >>"$GUARD_STATE_DIR/guard.log" 2>/dev/null || true
 }
 
 refuse_target() {
@@ -166,14 +177,17 @@ caller_is_argent_daemon() {
   exe=$(process_exe "$PPID") || return 1
   [[ ${exe##*/} == node ]] || return 1
   script=$(process_script "$PPID") || return 1
-  [[ $script == *"$ARGENT_DAEMON_SCRIPT" ]]
+  [[ $script == *"$ARGENT_DAEMON_SCRIPT" ]] || return 1
+  ARGENT_EXE=$exe
+  ARGENT_SCRIPT=$script
 }
 
 # argent_allowed INDEX SUBCOMMAND TARGET: argent's daemon may run SUBCOMMAND
 # on TARGET, though it does not hold the lease. Argent starts one long-lived
 # daemon that outlives the lease it was started in, so it carries an earlier
 # lease's token (or none) while it serves the current lease. It gets in only
-# when exactly one lease is live and running, TARGET is that lease's UDID
+# when exactly one lease is live and running (not booting or releasing:
+# sim-lease is cleaning the sim then), TARGET is that lease's UDID
 # (not its name), and TARGET is not protected; never to erase or delete the
 # sim. With several live leases the daemon cannot be tied to one of them, so
 # every leased sim stays closed to it.
@@ -232,7 +246,10 @@ check_simctl() {
       [[ -n ${LEASE_TOKENS[index]} ]] || continue
       if [[ ${arg^^} == "${LEASE_UDIDS[index]^^}" || $arg == "${LEASE_NAMES[index]}" ]]; then
         if [[ -z ${SIM_LEASE_TOKEN:-} || ${SIM_LEASE_TOKEN} != "${LEASE_TOKENS[index]}" ]]; then
-          argent_allowed "$index" "$subcommand" "$arg" && continue
+          if argent_allowed "$index" "$subcommand" "$arg"; then
+            record_allowance "${LEASE_TOKENS[index]}" "simctl $subcommand $arg"
+            continue
+          fi
           refuse_target "$index" "$subcommand" "$arg"
         fi
       fi

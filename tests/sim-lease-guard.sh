@@ -388,7 +388,7 @@ grep -q "^simctl spawn $IPHONE_2 launchctl list\$" "$XCRUN_TRACE" || fail "argen
 argent launch "${IPHONE_2,,}" com.example.holder
 [[ $RC -eq 0 ]] || fail "argent's daemon was refused on the leased sim (lower-case UDID): $OUT"
 # Each call let through is logged for audits, apart from refusals.
-[[ $(grep -cF $'\tfeedfacefeedfacefeedfacefeedface\t' "$TMP/state/guard.log") == 2 ]] ||
+[[ $(grep -F $'\tfeedfacefeedfacefeedfacefeedface\t' "$TMP/state/guard.log" | grep -cF $'\tallowed: ') == 2 ]] ||
   fail "argent's calls were not logged once each: $(cat "$TMP/state/guard.log")"
 grep -E $'\tfeedfacefeedfacefeedfacefeedface\tpid=[0-9]+ ppid=[0-9]+\tsimctl spawn '"$IPHONE_2"$'\tallowed: argent daemon '"$TMP/node-bin/node $ARGENT_SCRIPT"'$' \
   "$TMP/state/guard.log" >/dev/null || fail "argent's allowed spawn is not in the guard log: $(cat "$TMP/state/guard.log")"
