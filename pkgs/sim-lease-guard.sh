@@ -11,8 +11,13 @@
 # determined caller: anything that calls the real xcrun or simctl by absolute
 # path, or talks to CoreSimulator directly, is not seen here.
 #
-# The packaging puts a shebang, the marker line below, and JQ=<path> in front
-# of this file. The marker lets the shim skip itself (and other copies of
+# One caller outside the lease is let through: the daemon of argent (the npm
+# package @swmansion/argent, a simulator automation tool), on the UDID of the
+# one running lease. See argent_allowed.
+#
+# The packaging puts a shebang, the marker line below, JQ=<path>, and
+# sim-lease-protected.sh (PROTECTED_UDIDS, is_protected_udid) in front of
+# this file. The marker lets the shim skip itself (and other copies of
 # itself) when it looks for the real xcrun.
 set -euo pipefail
 
@@ -26,6 +31,9 @@ LEASE_NAMES=()
 LEASE_PIDS=()
 LEASE_TOKENS=()
 LEASE_STARTED=()
+LEASE_STATES=()
+# Argent's daemon: node running this script of the installed package.
+ARGENT_DAEMON_SCRIPT='/node_modules/@swmansion/argent/dist/tool-server.cjs'
 
 guard_log() {
   printf 'sim-lease-guard: %s\n' "$*" >&2
@@ -56,12 +64,12 @@ find_real_xcrun() {
 # Live leases of every pool prefix under the state directory. A record whose
 # PID is gone is stale: sim-lease reclaims it, and it guards nothing.
 load_leases() {
-  local file udid name pid token started
+  local file udid name pid token started state
   for file in "$GUARD_STATE_DIR"/*/leases/*; do
     [[ -f $file && $file != *.tmp.* ]] || continue
     # A non-whitespace separator: read keeps empty fields in place.
-    IFS=$'\x1f' read -r udid name pid token started < <(
-      "$JQ" -r '[.udid, .name, .pid, .token, .started] | map(. // "" | tostring) | join("\u001f")' \
+    IFS=$'\x1f' read -r udid name pid token started state < <(
+      "$JQ" -r '[.udid, .name, .pid, .token, .started, .state] | map(. // "" | tostring) | join("\u001f")' \
         "$file" 2>/dev/null
     ) || continue
     [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
@@ -71,6 +79,7 @@ load_leases() {
     LEASE_PIDS+=("$pid")
     LEASE_TOKENS+=("$token")
     LEASE_STARTED+=("$started")
+    LEASE_STATES+=("$state")
   done
   ((${#LEASE_UDIDS[@]} > 0))
 }
@@ -97,6 +106,80 @@ refuse_ambiguous() {
   guard_log "refusing 'simctl $subcommand $target': '$target' can resolve to a leased pool simulator while ${#LEASE_UDIDS[@]} sim-lease lease(s) are live."
   guard_log "name the simulator by UDID (inside 'sim-lease run', use SIM_UDID)."
   exit 77
+}
+
+# process_exe PID: the path of the executable file PID runs, with symlinks
+# resolved (not its argv[0], which the process chooses).
+process_exe() {
+  local pid=$1 line
+  if [[ -e /proc/$pid/exe ]]; then
+    readlink "/proc/$pid/exe"
+    return
+  fi
+  # macOS: the first text file lsof lists for a process is its executable.
+  [[ -x /usr/sbin/lsof ]] || return 1
+  while IFS= read -r line; do
+    if [[ $line == n/* ]]; then
+      printf '%s\n' "${line#n}"
+      return 0
+    fi
+  done < <(/usr/sbin/lsof -a -p "$pid" -d txt -Fn 2>/dev/null)
+  return 1
+}
+
+# process_script PID: the first argument of PID, an absolute path, with
+# its directories resolved. On macOS it is read from ps, split on spaces: a path with
+# spaces is not recognized.
+process_script() {
+  local pid=$1 script dir
+  local -a argv=()
+  if [[ -r /proc/$pid/cmdline ]]; then
+    mapfile -d '' -t argv <"/proc/$pid/cmdline"
+  elif [[ -x /bin/ps ]]; then
+    read -r -a argv < <(/bin/ps -ww -o args= -p "$pid" 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  script=${argv[1]:-}
+  # A regular file, not a symlink to one; its directories are resolved.
+  [[ $script == /* && -f $script && ! -L $script ]] || return 1
+  dir=$(cd -P -- "${script%/*}" 2>/dev/null && pwd -P) || return 1
+  printf '%s\n' "$dir/${script##*/}"
+}
+
+# caller_is_argent_daemon: the process that ran this shim is argent's daemon,
+# by what it runs: an executable file named node (resolved, so a symlink named
+# node does not count), whose first argument resolves to an existing file at
+# argent's tool-server.cjs. Environment variables are not looked at: any
+# process can set them. A process of this user can still pass on purpose (a
+# copy of another program named node, or a node script that changes its
+# process title), like any caller can bypass this shim on purpose.
+caller_is_argent_daemon() {
+  local exe script
+  exe=$(process_exe "$PPID") || return 1
+  [[ ${exe##*/} == node ]] || return 1
+  script=$(process_script "$PPID") || return 1
+  [[ $script == *"$ARGENT_DAEMON_SCRIPT" ]]
+}
+
+# argent_allowed INDEX SUBCOMMAND TARGET: argent's daemon may run SUBCOMMAND
+# on TARGET, though it does not hold the lease. Argent starts one long-lived
+# daemon that outlives the lease it was started in, so it carries an earlier
+# lease's token (or none) while it serves the current lease. It gets in only
+# when exactly one lease is live and running, TARGET is that lease's UDID
+# (not its name), and TARGET is not protected; never to erase or delete the
+# sim. With several live leases the daemon cannot be tied to one of them, so
+# every leased sim stays closed to it.
+argent_allowed() {
+  local index=$1 subcommand=$2 target=$3
+  case $subcommand in
+    erase | delete) return 1 ;;
+  esac
+  ((${#LEASE_UDIDS[@]} == 1)) || return 1
+  [[ ${LEASE_STATES[index]} == running ]] || return 1
+  [[ ${target^^} == "${LEASE_UDIDS[index]^^}" ]] || return 1
+  is_protected_udid "$target" && return 1
+  caller_is_argent_daemon
 }
 
 # check_simctl ARG...: the arguments after `simctl`.
@@ -142,6 +225,7 @@ check_simctl() {
       [[ -n ${LEASE_TOKENS[index]} ]] || continue
       if [[ ${arg^^} == "${LEASE_UDIDS[index]^^}" || $arg == "${LEASE_NAMES[index]}" ]]; then
         if [[ -z ${SIM_LEASE_TOKEN:-} || ${SIM_LEASE_TOKEN} != "${LEASE_TOKENS[index]}" ]]; then
+          argent_allowed "$index" "$subcommand" "$arg" && continue
           refuse_target "$index" "$subcommand" "$arg"
         fi
       fi

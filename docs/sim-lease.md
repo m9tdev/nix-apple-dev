@@ -14,7 +14,8 @@ booting another simulator for every job:
 - stale leases are recovered through device-lock ownership; PID liveness is
   diagnostic and used for the `STALE` status label, not for mutation safety;
 - `xcrun` and `simctl` guard shims refuse simctl calls on a leased simulator
-  from outside its lease (see [Guard against use outside a lease](#guard-against-use-outside-a-lease)).
+  from outside its lease, except for argent's daemon on the one running lease's
+  sim (see [Guard against use outside a lease](#guard-against-use-outside-a-lease)).
 
 The tool is a plain Bash CLI. It does not depend on a particular CI system or
 automation tool. Packages are available for `aarch64-darwin`; Xcode and an
@@ -187,6 +188,42 @@ sim-lease-guard: use a pool simulator only inside 'sim-lease run -- COMMAND', th
 Refusals are appended to `$SIM_LEASE_STATE_DIR/guard.log`, and when a lease
 ends `sim-lease` warns how many calls on its sim were refused.
 
+### Argent's daemon
+
+[Argent](https://github.com/software-mansion/argent) (npm
+`@swmansion/argent`), a simulator automation tool, runs `xcrun simctl` from a
+long-lived daemon (`node …/node_modules/@swmansion/argent/dist/tool-server.cjs
+start`). The daemon outlives the lease it was started in and serves later
+ones, so its environment holds an earlier lease's `SIM_LEASE_TOKEN`, or none,
+and the guard would refuse every call it makes on the current lease's sim
+(for example the `simctl spawn` calls behind its accessibility tree). The
+guard lets it through when all of these hold:
+
+- the process that ran the shim is argent's daemon: the executable file it
+  runs is named `node`, with symlinks resolved (on macOS, read with
+  `/usr/sbin/lsof`; on Linux, from `/proc`), and its first argument is an
+  absolute path that resolves to an existing regular file ending in
+  `/node_modules/@swmansion/argent/dist/tool-server.cjs` (read with `/bin/ps`
+  on macOS, split on spaces, so a path with spaces is not recognized);
+- exactly one lease is live, and it is running (not still booting: `sim-lease`
+  is cleaning the sim then);
+- the call names that lease's UDID (any case; not its pool name), and the UDID
+  is not protected (see below);
+- the subcommand is not `erase` or `delete`.
+
+Everything else stays as above. With two or more live leases, every leased sim
+stays closed to the daemon: it serves no lease in particular, so the guard
+cannot tell which sim is its own, and another agent's sim must not be reachable
+through a stale UDID. Its calls are then refused and logged like any other.
+
+No environment variable is trusted to identify the daemon: any process can set
+one. The check goes by what the calling process runs, which a mistaken caller
+does not imitate. A process of the same user can still pass on purpose, by
+running a copy of another program named `node` with that script path as its
+first argument, or by setting its process title to look like argent's command
+line; it then reaches only the one running lease's sim, which it could reach
+anyway by reading the lease record's token (see below).
+
 The shims only see what goes through them. They guard shells whose `PATH`
 finds them first: inside `sim-lease run` always, and elsewhere when the package
 is installed in the user's Nix profile and that profile's `bin` comes before
@@ -228,8 +265,9 @@ SIM_LEASE_PROTECTED_UDIDS='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA,BBBBBBBB-BBBB-BB
 ```
 
 The variable is additive and cannot remove built-in protections. For a permanent
-site list, add full UDIDs to `PROTECTED_UDIDS` near the top of
-`pkgs/sim-lease.sh` and rebuild. Find a device's full UDID with
+site list, add full UDIDs to `PROTECTED_UDIDS` in
+`pkgs/sim-lease-protected.sh` (shared by `sim-lease` and its guard shims) and
+rebuild. Find a device's full UDID with
 `xcrun simctl list devices --json`; do not use a name or short prefix as the
 protection key.
 

@@ -18,7 +18,7 @@ SH
 # The xcrun/simctl guard shims, next to sim-lease as in the package's bin.
 {
   printf '#!/usr/bin/env bash\n# sim-lease-guard: shim for xcrun and simctl\nJQ=jq\n'
-  cat "$ROOT/pkgs/sim-lease-guard.sh"
+  cat "$ROOT/pkgs/sim-lease-protected.sh" "$ROOT/pkgs/sim-lease-guard.sh"
 } >"$TMP/sim-lease-guard"
 ln -s sim-lease-guard "$TMP/xcrun"
 ln -s sim-lease-guard "$TMP/simctl"
@@ -26,7 +26,7 @@ ln -s sim-lease-guard "$TMP/simctl"
   printf '#!/usr/bin/env bash\nset -o errexit -o nounset -o pipefail\n'
   printf 'SIMSLIM=%q\nreadonly SIMSLIM\n' "$TMP/simslim"
   printf 'GUARD_DIR=%q\n' "$TMP"
-  cat "$ROOT/pkgs/sim-lease.sh"
+  cat "$ROOT/pkgs/sim-lease-protected.sh" "$ROOT/pkgs/sim-lease.sh"
 } >"$TMP/sim-lease"
 chmod +x "$TMP/simslim" "$TMP/sim-lease" "$TMP/sim-lease-guard"
 
