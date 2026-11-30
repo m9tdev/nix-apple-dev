@@ -341,4 +341,93 @@ expect_refused 'booted while a lease without a token is live'
 drop_fake_lease "$IPHONE_2"
 [[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
 
+# 7. Argent's daemon (npm @swmansion/argent: node running
+#    node_modules/@swmansion/argent/dist/tool-server.cjs) outlives the lease
+#    that started it, so it never holds the current lease's token. It may call
+#    simctl on the UDID of the one running lease, and nothing else.
+#    The stand-in: a copy of bash named `node`, running a script at argent's
+#    path that makes the simctl call it is given (argent runs `xcrun simctl`
+#    itself, so the guard's parent is the daemon).
+ARGENT_DIR=$TMP/project/node_modules/@swmansion/argent
+ARGENT_SCRIPT=$ARGENT_DIR/dist/tool-server.cjs
+mkdir -p "$ARGENT_DIR/dist" "$TMP/node-bin" "$TMP/fake-node"
+cp "$(command -v bash)" "$TMP/node-bin/node"
+cat >"$ARGENT_SCRIPT" <<'SH'
+"$@"
+rc=$?
+exit "$rc"
+SH
+cp "$ARGENT_SCRIPT" "$TMP/project/other-tool.cjs"
+ln -s "$(command -v bash)" "$TMP/fake-node/node"
+
+# argent SUBCOMMAND UDID [ARG...]: the daemon runs `xcrun simctl` on UDID, with
+# the token of an earlier lease still in its environment. Sets OUT and RC.
+argent() {
+  local subcommand=$1 udid=$2
+  shift 2
+  outside env SIM_LEASE_TOKEN=0123456789abcdef0123456789abcdef \
+    "$TMP/node-bin/node" "$ARGENT_SCRIPT" xcrun simctl "$subcommand" "$udid" "$@"
+}
+
+: >"$XCRUN_TRACE"
+# 7a. One running lease: argent's daemon reaches its sim.
+fake_lease "$IPHONE_2" '{name: "pool-test-iphone-2", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
+argent spawn "$IPHONE_2" launchctl list
+[[ $RC -eq 0 ]] || fail "argent's daemon was refused on the leased sim: $OUT"
+grep -q "^simctl spawn $IPHONE_2 launchctl list\$" "$XCRUN_TRACE" || fail "argent's spawn did not reach the leased sim"
+argent launch "${IPHONE_2,,}" com.example.holder
+[[ $RC -eq 0 ]] || fail "argent's daemon was refused on the leased sim (lower-case UDID): $OUT"
+# ... but not to erase or delete it, nor by name.
+argent erase "$IPHONE_2"
+expect_refused 'argent erasing the leased sim'
+argent delete "$IPHONE_2"
+expect_refused 'argent deleting the leased sim'
+argent spawn pool-test-iphone-2 launchctl list
+expect_refused 'argent naming the leased sim instead of its UDID'
+
+# 7b. Anyone else outside the lease is still refused: the same script under
+#     another interpreter, a symlink called node, or node running another script.
+outside bash "$ARGENT_SCRIPT" xcrun simctl spawn "$IPHONE_2" launchctl list
+expect_refused "argent's script run by bash"
+outside "$TMP/fake-node/node" "$ARGENT_SCRIPT" xcrun simctl spawn "$IPHONE_2" launchctl list
+expect_refused 'a symlink named node'
+outside "$TMP/node-bin/node" "$TMP/project/other-tool.cjs" xcrun simctl spawn "$IPHONE_2" launchctl list
+expect_refused 'node running another script'
+outside xcrun simctl spawn "$IPHONE_2" launchctl list
+expect_refused 'a plain outside call'
+drop_fake_lease "$IPHONE_2"
+
+# 7c. No running lease: a lease still booting (sim-lease is cleaning the sim)
+#     is not open to argent.
+fake_lease "$IPHONE_2" '{name: "pool-test-iphone-2", state: "booting", token: "feedfacefeedfacefeedfacefeedface"}'
+argent spawn "$IPHONE_2" launchctl list
+expect_refused 'argent on a lease that is still booting'
+drop_fake_lease "$IPHONE_2"
+
+# 7d. Two live leases: the daemon serves no lease in particular, so it cannot
+#     be told which sim is its own; another agent's sim stays closed.
+fake_lease "$IPHONE_1" '{name: "pool-test-iphone-1", state: "running", token: "0badc0de0badc0de0badc0de0badc0de"}'
+HOLDER_1=$HOLDER
+fake_lease "$IPHONE_2" '{name: "pool-test-iphone-2", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
+argent spawn "$IPHONE_1" launchctl list
+expect_refused 'argent on a sim while another lease is live'
+argent spawn "$IPHONE_2" launchctl list
+expect_refused 'argent on a sim while another lease is live'
+drop_fake_lease "$IPHONE_2"
+HOLDER=$HOLDER_1
+drop_fake_lease "$IPHONE_1"
+
+# 7e. A protected sim is never opened to argent, even if a lease record names it.
+mkdir -p "$TMP/state/pool-test-/leases"
+for udid in "$GBO" "$DUO_BASE"; do
+  fake_lease "$udid" '{name: "pool-test-iphone-1", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
+  argent spawn "$udid" launchctl list
+  expect_refused "argent on protected $udid"
+  drop_fake_lease "$udid"
+done
+if grep -vE '^simctl list ' "$XCRUN_TRACE" | grep -vE "^simctl (spawn $IPHONE_2 launchctl list|launch ${IPHONE_2,,} com.example.holder)\$" | grep -q .; then
+  fail "a refused argent call reached xcrun: $(cat "$XCRUN_TRACE")"
+fi
+[[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
+
 echo 'guard test: PASS'
