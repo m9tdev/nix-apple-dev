@@ -27,7 +27,7 @@ TMP=$(mktemp -d)
 LEASE_PID=
 HOLDER=
 cleanup() {
-  touch "$TMP/go" 2>/dev/null || true
+  touch "$TMP/go" "$TMP/go-8" "$TMP/fake/resume" 2>/dev/null || true
   [[ -z $HOLDER ]] || kill "$HOLDER" 2>/dev/null || true
   if [[ -n $LEASE_PID ]]; then
     kill "$LEASE_PID" 2>/dev/null || true
@@ -85,6 +85,12 @@ cat >"$TMP/bin/xcrun" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$XCRUN_TRACE"
+# A test can hold sim-lease in its release cleanup: with $FAKE/pause set, the
+# keychain reset waits (outside the device lock) until $FAKE/resume exists.
+if [[ -e $FAKE/pause && $1 == simctl && ${2:-} == keychain ]]; then
+  touch "$FAKE/paused"
+  while [[ ! -e $FAKE/resume ]]; do sleep 0.1; done
+fi
 # shellcheck source=/dev/null
 source "$(dirname "$0")/fake-lib"
 case "$*" in
@@ -358,6 +364,10 @@ rc=$?
 exit "$rc"
 SH
 cp "$ARGENT_SCRIPT" "$TMP/project/other-tool.cjs"
+# Argent's path, but the file there is a symlink to another script.
+LINKED_SCRIPT=$TMP/linked/node_modules/@swmansion/argent/dist/tool-server.cjs
+mkdir -p "${LINKED_SCRIPT%/*}"
+ln -s "$TMP/project/other-tool.cjs" "$LINKED_SCRIPT"
 ln -s "$(command -v bash)" "$TMP/fake-node/node"
 
 # argent SUBCOMMAND UDID [ARG...]: the daemon runs `xcrun simctl` on UDID, with
@@ -377,6 +387,11 @@ argent spawn "$IPHONE_2" launchctl list
 grep -q "^simctl spawn $IPHONE_2 launchctl list\$" "$XCRUN_TRACE" || fail "argent's spawn did not reach the leased sim"
 argent launch "${IPHONE_2,,}" com.example.holder
 [[ $RC -eq 0 ]] || fail "argent's daemon was refused on the leased sim (lower-case UDID): $OUT"
+# Each call let through is logged for audits, apart from refusals.
+[[ $(grep -cF $'\tfeedfacefeedfacefeedfacefeedface\t' "$TMP/state/guard.log") == 2 ]] ||
+  fail "argent's calls were not logged once each: $(cat "$TMP/state/guard.log")"
+grep -E $'\tfeedfacefeedfacefeedfacefeedface\tpid=[0-9]+ ppid=[0-9]+\tsimctl spawn '"$IPHONE_2"$'\tallowed: argent daemon '"$TMP/node-bin/node $ARGENT_SCRIPT"'$' \
+  "$TMP/state/guard.log" >/dev/null || fail "argent's allowed spawn is not in the guard log: $(cat "$TMP/state/guard.log")"
 # ... but not to erase or delete it, nor by name.
 argent erase "$IPHONE_2"
 expect_refused 'argent erasing the leased sim'
@@ -393,6 +408,8 @@ outside "$TMP/fake-node/node" "$ARGENT_SCRIPT" xcrun simctl spawn "$IPHONE_2" la
 expect_refused 'a symlink named node'
 outside "$TMP/node-bin/node" "$TMP/project/other-tool.cjs" xcrun simctl spawn "$IPHONE_2" launchctl list
 expect_refused 'node running another script'
+outside "$TMP/node-bin/node" "$LINKED_SCRIPT" xcrun simctl spawn "$IPHONE_2" launchctl list
+expect_refused "node running a symlink at argent's path"
 outside xcrun simctl spawn "$IPHONE_2" launchctl list
 expect_refused 'a plain outside call'
 drop_fake_lease "$IPHONE_2"
@@ -428,6 +445,39 @@ done
 if grep -vE '^simctl list ' "$XCRUN_TRACE" | grep -vE "^simctl (spawn $IPHONE_2 launchctl list|launch ${IPHONE_2,,} com.example.holder)\$" | grep -q .; then
   fail "a refused argent call reached xcrun: $(cat "$XCRUN_TRACE")"
 fi
+[[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
+
+# 8. A real lease: argent's daemon reaches its sim while the command runs, but
+#    not once the lease is releasing (sim-lease is cleaning the sim). The
+#    release report counts only refusals, not calls let through.
+PATH=$GUARDED_PATH "$SIM_LEASE" run -- sh -c '
+  echo "$SIM_UDID" >"'"$TMP"'/ready-8"
+  while [ ! -e "'"$TMP"'/go-8" ]; do sleep 0.1; done' >"$TMP/lease-8.out" 2>&1 &
+LEASE_PID=$!
+for _ in $(seq 100); do
+  [[ -e $TMP/ready-8 ]] && break
+  kill -0 "$LEASE_PID" 2>/dev/null || fail "the second lease ended early: $(cat "$TMP/lease-8.out")"
+  sleep 0.1
+done
+LEASED=$(cat "$TMP/ready-8") || fail "the second lease did not start: $(cat "$TMP/lease-8.out")"
+argent spawn "$LEASED" launchctl list
+[[ $RC -eq 0 ]] || fail "argent's daemon was refused on a running lease: $OUT"
+touch "$FAKE/pause" "$TMP/go-8"
+for _ in $(seq 100); do
+  [[ -e $FAKE/paused ]] && break
+  sleep 0.1
+done
+[[ -e $FAKE/paused ]] || fail "the release did not reach its keychain reset: $(cat "$TMP/lease-8.out")"
+[[ $(jq -r .state "$TMP/state/pool-test-/leases/$LEASED") == releasing ]] ||
+  fail "the lease record is not marked releasing during cleanup: $(cat "$TMP/state/pool-test-/leases/$LEASED")"
+argent spawn "$LEASED" launchctl list
+expect_refused 'argent during the release cleanup'
+touch "$FAKE/resume"
+wait "$LEASE_PID" || fail "the second lease failed: $(cat "$TMP/lease-8.out")"
+LEASE_PID=
+rm -f "$FAKE/pause" "$FAKE/paused" "$FAKE/resume"
+grep -q 'refused 1 simctl calls on this sim from outside the lease' "$TMP/lease-8.out" ||
+  fail "the release report miscounted refusals: $(cat "$TMP/lease-8.out")"
 [[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
 
 echo 'guard test: PASS'
