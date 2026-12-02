@@ -13,7 +13,7 @@
 #
 # One caller outside the lease is let through: the daemon of argent (the npm
 # package @swmansion/argent, a simulator automation tool), on the UDID of the
-# one running lease. See argent_allowed.
+# running lease it works for. See argent_allowed.
 #
 # The packaging puts a shebang, the marker line below, JQ=<path>, and
 # sim-lease-protected.sh (PROTECTED_UDIDS, is_protected_udid) in front of
@@ -34,6 +34,7 @@ LEASE_STARTED=()
 LEASE_STATES=()
 ARGENT_EXE=
 ARGENT_SCRIPT=
+ARGENT_CLIENT=
 # Argent's daemon: node running this script of the installed package.
 ARGENT_DAEMON_SCRIPT='/node_modules/@swmansion/argent/dist/tool-server.cjs'
 
@@ -95,12 +96,15 @@ record_refusal() {
 }
 
 # A call on a leased sim let through for argent's daemon, logged for audits:
-# the refusal format plus a fifth field (sim-lease counts only refusals).
+# the refusal format plus a fifth field (sim-lease counts only refusals),
+# which names the client in the lease when that is what let it through.
 record_allowance() {
   local token=$1 command=$2 now
   printf -v now '%(%Y-%m-%dT%H:%M:%S%z)T' -1
-  printf '%s\t%s\tpid=%s ppid=%s\t%s\tallowed: argent daemon %s %s\n' "$now" "$token" "$$" "$PPID" \
-    "$command" "$ARGENT_EXE" "$ARGENT_SCRIPT" >>"$GUARD_STATE_DIR/guard.log" 2>/dev/null || true
+  local client=''
+  [[ -z $ARGENT_CLIENT ]] || client=" for client PID $ARGENT_CLIENT in this lease"
+  printf '%s\t%s\tpid=%s ppid=%s\t%s\tallowed: argent daemon %s %s%s\n' "$now" "$token" "$$" "$PPID" \
+    "$command" "$ARGENT_EXE" "$ARGENT_SCRIPT" "$client" >>"$GUARD_STATE_DIR/guard.log" 2>/dev/null || true
 }
 
 refuse_target() {
@@ -182,25 +186,127 @@ caller_is_argent_daemon() {
   ARGENT_SCRIPT=$script
 }
 
+# process_tree PID: PID and its descendants, one per line.
+process_tree() {
+  local -a level=("$1") next=()
+  local -A children=()
+  local stat pid ppid rest
+  printf '%s\n' "$1"
+  if [[ -r /proc/$1/stat ]]; then
+    # Linux: the parent of each process, from /proc/PID/stat (the command
+    # name, in parentheses, may itself hold spaces and parentheses).
+    for stat in /proc/[0-9]*/stat; do
+      IFS= read -r rest 2>/dev/null <"$stat" || continue
+      pid=${rest%% *}
+      rest=${rest##*) }
+      read -r _ ppid _ <<<"$rest"
+      children[$ppid]+="$pid "
+    done
+    while ((${#level[@]} > 0)); do
+      next=()
+      for pid in "${level[@]}"; do
+        # shellcheck disable=SC2206 # a list of PIDs
+        next+=(${children[$pid]:-})
+      done
+      ((${#next[@]} > 0)) && printf '%s\n' "${next[@]}"
+      level=("${next[@]}")
+    done
+    return 0
+  fi
+  [[ -x /usr/bin/pgrep ]] || return 1
+  while ((${#level[@]} > 0)); do
+    mapfile -t next < <(IFS=,; /usr/bin/pgrep -P "${level[*]}" 2>/dev/null)
+    ((${#next[@]} > 0)) && printf '%s\n' "${next[@]}"
+    level=("${next[@]}")
+  done
+}
+
+# tcp_connections PID...: each established TCP connection of these processes,
+# one per line: PID LOCAL REMOTE (addresses in the system's own notation, the
+# same for both ends of a connection).
+tcp_connections() {
+  local pid fd link table near far state inode line current=''
+  local -A owner=()
+  if [[ -d /proc/$1/fd ]]; then
+    for pid in "$@"; do
+      for fd in /proc/"$pid"/fd/*; do
+        link=$(readlink "$fd" 2>/dev/null) || continue
+        [[ $link == 'socket:['*']' ]] || continue
+        link=${link#socket:[}
+        owner[${link%]}]=$pid
+      done
+    done
+    ((${#owner[@]} > 0)) || return 0
+    for table in /proc/net/tcp /proc/net/tcp6; do
+      [[ -r $table ]] || continue
+      # sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+      while read -r _ near far state _ _ _ _ _ inode _; do
+        [[ $state == 01 && -n ${owner[$inode]:-} ]] || continue
+        printf '%s %s %s\n' "${owner[$inode]}" "$near" "$far"
+      done <"$table"
+    done
+    return 0
+  fi
+  # macOS: -F lists a p<PID> line, then an n<LOCAL>-><REMOTE> line per socket.
+  [[ -x /usr/sbin/lsof ]] || return 1
+  while IFS= read -r line; do
+    case $line in
+      p*) current=${line#p} ;;
+      n*'->'*)
+        line=${line#n}
+        printf '%s %s %s\n' "$current" "${line%%->*}" "${line#*->}"
+        ;;
+    esac
+  done < <(IFS=,; /usr/sbin/lsof -nP -a -p "$*" -iTCP -sTCP:ESTABLISHED -Fpn 2>/dev/null)
+}
+
+# argent_serves_lease INDEX: argent's daemon ($PPID) has a TCP connection open
+# with a process of that lease, the lease's sim-lease PID or a descendant: it
+# is answering a request from inside the lease right now. Argent's command-line
+# client and MCP server send each tool call to the daemon over HTTP on
+# 127.0.0.1 and wait for the answer, so the connection stays open while the
+# daemon runs simctl for it. Sets ARGENT_CLIENT to that process's PID.
+argent_serves_lease() {
+  local index=$1 pid near far
+  local -a tree=()
+  local -A daemon_ends=()
+  while read -r pid near far; do
+    daemon_ends["$far $near"]=1
+  done < <(tcp_connections "$PPID")
+  ((${#daemon_ends[@]} > 0)) || return 1
+  mapfile -t tree < <(process_tree "${LEASE_PIDS[index]}")
+  ((${#tree[@]} > 0)) || return 1
+  while read -r pid near far; do
+    if [[ -n ${daemon_ends["$near $far"]:-} ]]; then
+      ARGENT_CLIENT=$pid
+      return 0
+    fi
+  done < <(tcp_connections "${tree[@]}")
+  return 1
+}
+
 # argent_allowed INDEX SUBCOMMAND TARGET: argent's daemon may run SUBCOMMAND
-# on TARGET, though it does not hold the lease. Argent starts one long-lived
-# daemon that outlives the lease it was started in, so it carries an earlier
-# lease's token (or none) while it serves the current lease. It gets in only
-# when exactly one lease is live and running (not booting or releasing:
-# sim-lease is cleaning the sim then), TARGET is that lease's UDID
-# (not its name), and TARGET is not protected; never to erase or delete the
-# sim. With several live leases the daemon cannot be tied to one of them, so
-# every leased sim stays closed to it.
+# on TARGET, though it does not hold the lease. Argent starts long-lived
+# daemons that outlive the lease they were started in and serve every session
+# of this user, so a daemon carries an earlier lease's token (or none) while
+# it works for the current lease. It gets in only when TARGET's lease is
+# running (not booting or releasing: sim-lease is cleaning the sim then),
+# TARGET is that lease's UDID (not its name), and TARGET is not protected;
+# never to erase or delete the sim. On top of that, either the lease is the
+# only live one, or the daemon is answering a request from inside that lease
+# (argent_serves_lease). A daemon working for one lease, or for a session
+# outside any lease, does not reach another live lease's sim.
 argent_allowed() {
   local index=$1 subcommand=$2 target=$3
   case $subcommand in
     erase | delete) return 1 ;;
   esac
-  ((${#LEASE_UDIDS[@]} == 1)) || return 1
   [[ ${LEASE_STATES[index]} == running ]] || return 1
   [[ ${target^^} == "${LEASE_UDIDS[index]^^}" ]] || return 1
   is_protected_udid "$target" && return 1
-  caller_is_argent_daemon
+  caller_is_argent_daemon || return 1
+  ((${#LEASE_UDIDS[@]} == 1)) && return 0
+  argent_serves_lease "$index"
 }
 
 # check_simctl ARG...: the arguments after `simctl`.
