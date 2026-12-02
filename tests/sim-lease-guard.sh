@@ -498,7 +498,8 @@ grep -q 'refused 1 simctl calls on this sim from outside the lease' "$TMP/lease-
 #    sim's lease, and nothing else on a leased sim.
 #    The stand-in daemon is a copy of python3 named `node`, at argent's path,
 #    that runs one simctl call per connection (or, for `@connect PORT_FILE`,
-#    opens a connection of its own and keeps it, as argent does to Metro), with
+#    opens a connection of its own and keeps it, as argent does to Metro; for
+#    `@child SCRIPT ARG...`, starts `bash SCRIPT ARG...` as its child), with
 #    the guard first on PATH and an earlier lease's token. The stand-in client
 #    is a bash script; listener.py accepts connections and keeps them.
 PYTHON=$(command -v python3) || fail 'python3 is needed for the argent daemon stand-in'
@@ -513,6 +514,10 @@ OTHER_AX_SERVICE=$TMP/project/node_modules/@swmansion/argent/bin/darwin/ax-servi
 mkdir -p "${SEAL_SCRIPT%/*}" "${AX_SERVICE%/*}" "${OTHER_AX_SERVICE%/*}"
 : >"$AX_SERVICE"
 : >"$OTHER_AX_SERVICE"
+: >"$SEAL_PKG/bin/darwin/simulator-server"
+ln -s /bin/sh "$SEAL_PKG/bin/darwin/tvos-ax-service"
+mkdir -p "$TMP/linked-ax"
+ln -s "$AX_SERVICE" "$TMP/linked-ax/ax-service"
 cat >"$SEAL_SCRIPT" <<'PY'
 import os, socket, subprocess, sys, threading
 
@@ -530,6 +535,10 @@ def serve(conn):
         if args[0] == "@connect":
             with open(args[1]) as port_file:
                 own.append(socket.create_connection(("127.0.0.1", int(port_file.read()))))
+            conn.sendall(b"0\n")
+            return
+        if args[0] == "@child":
+            subprocess.Popen(["bash", *args[1:]])
             conn.sendall(b"0\n")
             return
         done = subprocess.run(["xcrun", "simctl", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -570,9 +579,11 @@ cat <&3
 exit "$rc"
 SH
 cat >"$TMP/hold" <<'SH'
-# hold PORT_FILE READY: open a connection to the port and keep it open.
+# hold PORT_FILE READY: open a connection to the port and keep it open;
+# READY gets this process's PID.
 exec 3<>"/dev/tcp/127.0.0.1/$(cat "$1")"
-touch "$2"
+echo $$ >"$2.tmp"
+mv "$2.tmp" "$2"
 exec sleep 600
 SH
 # The lease's command: it runs each queued command file, as an agent's loop
@@ -673,6 +684,7 @@ kill_bg() {
   rm -f "$TMP/bg.pids"
 }
 DESCRIBE=(defaults write com.apple.Accessibility AutomationEnabled -bool true)
+AX_READ=(defaults read com.apple.Accessibility IgnoreAXServerEntitlements)
 AX_SPAWN=("$AX_SERVICE" --socket /tmp/argent-ax.sock --timeout 3600)
 NATIVE_DEVTOOLS=(launchctl setenv DYLD_INSERT_LIBRARIES "$SEAL_PKG/dylibs/libArgentInjectionBootstrap.dylib")
 
@@ -689,6 +701,17 @@ in_lease spawn "$LEASED" "${DESCRIBE[@]}"
 [[ $RC -eq 0 ]] || fail "argent's describe was refused from inside the lease that started the daemon: $OUT"
 CLIENT=$(grep -F $'\tsimctl spawn '"$LEASED"$'\tallowed: ' "$TMP/state/guard.log" | sed -n 's/.* for client PID \([0-9]*\) in this lease$/\1/p' | tail -n 1)
 [[ -n $CLIENT && $CLIENT != "$DAEMON" ]] || fail "the call was not let through for a client other than the daemon: $(cat "$TMP/state/guard.log")"
+# The daemon and its own children are not the lease's clients, though they
+# are in the lease's process tree: a child of the daemon (as its
+# simulator-server or ax-service are) holding a connection to it does not let
+# the daemon's calls for an outside client through.
+from_outside @child "$TMP/hold" "$Q/argent-port" "$TMP/daemon-child-held"
+[[ $RC -eq 0 ]] || fail "the daemon did not start its child: $OUT"
+wait_for "$TMP/daemon-child-held"
+cat "$TMP/daemon-child-held" >>"$TMP/bg.pids"
+from_outside spawn "$LEASED" "${DESCRIBE[@]}"
+expect_refused "argent's describe for an outside client while a child of the daemon holds a connection to it"
+kill_bg
 end_lease
 kill "$DAEMON"
 DAEMON=
@@ -739,10 +762,24 @@ for udid in "$GBO" "$DUO_BASE"; do
 done
 
 # 10c. With several leases live, a client inside the lease gets only the
-#      accessibility calls: not the devtools setup, other programs, another
-#      package's ax-service, or other subcommands.
+#      accessibility calls (defaults read of the accessibility domain and
+#      launchctl list too): not the devtools setup (launchctl setenv or
+#      getenv), other programs (another binary of argent's package, a symlink
+#      named ax-service, another package's ax-service), or other subcommands.
+in_lease spawn "$LEASED" "${AX_READ[@]}"
+[[ $RC -eq 0 ]] || fail "argent's defaults read of the accessibility domain was refused while another lease runs: $OUT"
+in_lease spawn "$LEASED" launchctl list
+[[ $RC -eq 0 ]] || fail "argent's launchctl list was refused while another lease runs: $OUT"
 in_lease spawn "$LEASED" "${NATIVE_DEVTOOLS[@]}"
 expect_77 "argent's devtools setup while another lease runs"
+in_lease spawn "$LEASED" launchctl getenv DYLD_INSERT_LIBRARIES
+expect_77 "argent's launchctl getenv while another lease runs"
+in_lease spawn "$LEASED" "$SEAL_PKG/bin/darwin/simulator-server" ios --id "$LEASED"
+expect_77 "another binary of argent's package while another lease runs"
+in_lease spawn "$LEASED" "$SEAL_PKG/bin/darwin/tvos-ax-service" --socket /tmp/argent-ax.sock
+expect_77 "a symlink named tvos-ax-service in argent's package while another lease runs"
+in_lease spawn "$LEASED" "$TMP/linked-ax/ax-service" --socket /tmp/argent-ax.sock
+expect_77 "a symlink named ax-service to argent's ax-service while another lease runs"
 in_lease spawn "$LEASED" /bin/sh -c true
 expect_77 'argent spawning another program while another lease runs'
 in_lease spawn "$LEASED" "$OTHER_AX_SERVICE" --socket /tmp/argent-ax.sock
@@ -790,12 +827,13 @@ in_lease spawn "$OTHER" "${DESCRIBE[@]}"
 grep -qF $'\tsimctl spawn '"$OTHER"$'\t' "$TMP/state/guard.log" && fail "a call on a sim no lease holds was logged: $(cat "$TMP/state/guard.log")"
 if grep -vE '^simctl list ' "$XCRUN_TRACE" |
   grep -vxF -e "simctl spawn $LEASED ${DESCRIBE[*]}" -e "simctl spawn $LEASED ${NATIVE_DEVTOOLS[*]}" \
-    -e "simctl spawn $LEASED ${AX_SPAWN[*]}" -e "simctl spawn $OTHER ${DESCRIBE[*]}" | grep -q .; then
+    -e "simctl spawn $LEASED ${AX_SPAWN[*]}" -e "simctl spawn $LEASED ${AX_READ[*]}" \
+    -e "simctl spawn $LEASED launchctl list" -e "simctl spawn $OTHER ${DESCRIBE[*]}" | grep -q .; then
   fail "a refused argent call reached xcrun: $(cat "$XCRUN_TRACE")"
 fi
 drop_fake_lease "$OTHER_POOL"
 end_lease
-grep -q 'refused 14 simctl calls on this sim from outside the lease' "$Q/lease.out" ||
+grep -q 'refused 18 simctl calls on this sim from outside the lease' "$Q/lease.out" ||
   fail "the release report miscounted refusals: $(grep refused "$Q/lease.out")"
 kill "$DAEMON"
 DAEMON=
