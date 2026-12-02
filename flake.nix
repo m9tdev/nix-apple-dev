@@ -252,6 +252,7 @@
                   nativeBuildInputs = [
                     pkgs.coreutils
                     pkgs.jq
+                    pkgs.python3
                     pkgs.util-linux
                   ];
                 }

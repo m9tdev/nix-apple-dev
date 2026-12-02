@@ -426,7 +426,7 @@ store-path dependency is not installed as a profile command and has no separate 
 
 The tests run against fake `xcrun`, `simslim` and `plutil` commands, so they
 need no simulator and also run on Linux. From a checkout, with bash, coreutils,
-util-linux (`flock`) and jq (and shellcheck, if installed):
+util-linux (`flock`), jq and python3 (and shellcheck, if installed):
 
 ```sh
 bash tests/sim-lease-local.sh
