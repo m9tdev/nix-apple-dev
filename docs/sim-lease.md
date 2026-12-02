@@ -222,15 +222,14 @@ With several live leases, only these calls can get through:
 - `simctl spawn UDID defaults write com.apple.Accessibility FLAG -bool true`,
   for `AutomationEnabled`, `AccessibilityEnabled` and
   `ApplicationAccessibilityEnabled`;
-- `simctl spawn UDID defaults read com.apple.Accessibility KEY`,
-  `simctl spawn UDID launchctl list` and `simctl spawn UDID launchctl getenv
-  NAME`;
+- `simctl spawn UDID defaults read com.apple.Accessibility KEY` and
+  `simctl spawn UDID launchctl list`;
 - `simctl spawn UDID PATH ARG...`, where PATH is `bin/darwin/ax-service` or
   `bin/darwin/tvos-ax-service` of the daemon's own argent package (resolved,
   not a symlink).
 
 and only while a process of the lease, its `sim-lease` process or a
-descendant (the daemon left out), has a TCP connection open to one of the
+descendant (the daemon and its own descendants left out), has a TCP connection open to one of the
 daemon's listening ports (read with `/usr/sbin/lsof` and `/usr/bin/pgrep -a
 -P` on macOS; on Linux, from `/proc`). Connections the daemon opens itself,
 for example to Metro or an app's debugger, do not count. Argent's
@@ -246,7 +245,8 @@ it keeps one open) counts too. While it is open, the daemon's accessibility
 calls on that lease's sim get through whoever asked for them, another
 session's request with a stale UDID included. Everything else stays refused
 then: the devtools setup (`simctl spawn UDID launchctl setenv
-DYLD_INSERT_LIBRARIES …`, which every daemon does on each booted sim), other
+DYLD_INSERT_LIBRARIES …`, which every daemon does on each booted sim, and the
+`launchctl getenv` calls around it), other
 programs, other subcommands (`boot`, `shutdown`, `install`, `uninstall`,
 `rename`, …), and every call on another lease's sim. Refused calls are logged
 like any other.

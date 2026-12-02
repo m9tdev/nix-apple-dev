@@ -188,11 +188,13 @@ caller_is_argent_daemon() {
   ARGENT_SCRIPT=$script
 }
 
-# process_tree PID: PID and its descendants, one per line.
+# process_tree PID STOP: PID and its descendants, one per line, leaving out
+# STOP and its own descendants.
 process_tree() {
-  local -a level=("$1") next=()
+  local stop=$2
+  local -a level=("$1") next=() found=()
   local -A children=()
-  local stat pid ppid rest
+  local stat pid ppid rest child
   printf '%s\n' "$1"
   if [[ -r /proc/$1/stat ]]; then
     # Linux: the parent of each process, from /proc/PID/stat (the command
@@ -208,7 +210,10 @@ process_tree() {
       next=()
       for pid in "${level[@]}"; do
         # shellcheck disable=SC2206 # a list of PIDs
-        next+=(${children[$pid]:-})
+        found=(${children[$pid]:-})
+        for child in "${found[@]}"; do
+          [[ $child == "$stop" ]] || next+=("$child")
+        done
       done
       ((${#next[@]} > 0)) && printf '%s\n' "${next[@]}"
       level=("${next[@]}")
@@ -219,7 +224,11 @@ process_tree() {
   while ((${#level[@]} > 0)); do
     # -a: BSD pgrep leaves out its own ancestors otherwise, and the lease's
     # command can be one of them (the daemon can be its child).
-    mapfile -t next < <(IFS=,; /usr/bin/pgrep -a -P "${level[*]}" 2>/dev/null)
+    mapfile -t found < <(IFS=,; /usr/bin/pgrep -a -P "${level[*]}" 2>/dev/null)
+    next=()
+    for pid in "${found[@]}"; do
+      [[ $pid == "$stop" ]] || next+=("$pid")
+    done
     ((${#next[@]} > 0)) && printf '%s\n' "${next[@]}"
     level=("${next[@]}")
   done
@@ -272,7 +281,8 @@ tcp_sockets() {
 
 # argent_serves_lease INDEX: argent's daemon ($PPID) is answering a request
 # from inside that lease: a process of the lease (its sim-lease PID or a
-# descendant, the daemon left out) has a connection open to one of the
+# descendant, the daemon and its own descendants left out) has a connection
+# open to one of the
 # daemon's listening ports. Argent's command-line client and MCP server send
 # each tool call to the daemon over HTTP on 127.0.0.1 and wait for the answer,
 # so the connection stays open while the daemon runs simctl for it; it can
@@ -298,9 +308,7 @@ argent_serves_lease() {
     fi
   done
   ((${#daemon_ends[@]} > 0)) || return 1
-  while read -r pid; do
-    [[ $pid == "$PPID" ]] || tree+=("$pid")
-  done < <(process_tree "${LEASE_PIDS[index]}")
+  mapfile -t tree < <(process_tree "${LEASE_PIDS[index]}" "$PPID")
   ((${#tree[@]} > 0)) || return 1
   while read -r pid kind near far; do
     if [[ $kind == ESTABLISHED && -n ${daemon_ends["$near $far"]:-} ]]; then
@@ -314,8 +322,8 @@ argent_serves_lease() {
 # argent_accessibility_call SUBCOMMAND: the call (with DEVICE_ARGS) is one of
 # those behind argent's accessibility tree (describe): `spawn UDID defaults
 # write com.apple.Accessibility FLAG -bool true` for its three flags, `spawn
-# UDID defaults read com.apple.Accessibility KEY`, `spawn UDID launchctl list`
-# or `getenv NAME`, or `spawn UDID AX_SERVICE ARG...`, where AX_SERVICE is
+# UDID defaults read com.apple.Accessibility KEY`, `spawn UDID launchctl list`,
+# or `spawn UDID AX_SERVICE ARG...`, where AX_SERVICE is
 # bin/darwin/ax-service or tvos-ax-service of the daemon's own argent package.
 argent_accessibility_call() {
   local subcommand=$1 program dir
@@ -330,9 +338,6 @@ argent_accessibility_call() {
       ;;
   esac
   if ((${#call[@]} == 4)) && [[ ${call[0]} == defaults && ${call[1]} == read && ${call[2]} == com.apple.Accessibility ]]; then
-    return 0
-  fi
-  if ((${#call[@]} == 3)) && [[ ${call[0]} == launchctl && ${call[1]} == getenv ]]; then
     return 0
   fi
   program=${call[0]:-}
