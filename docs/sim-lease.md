@@ -213,23 +213,56 @@ through when all of these hold:
   running (not still booting or already releasing: `sim-lease` is cleaning
   the sim then), and the UDID is not protected (see below);
 - the subcommand is not `erase` or `delete`;
-- that lease is the only live one, or the daemon is answering a request from
-  inside it: the daemon has an established TCP connection with the lease's
-  `sim-lease` process or one of its descendants (read with `/usr/sbin/lsof`
-  and `/usr/bin/pgrep -P` on macOS; on Linux, from `/proc`). Argent's
-  command-line client and its MCP server hand each tool call to the daemon
-  over HTTP on 127.0.0.1 and wait for the answer, so `argent run describe
-  --udid "$SIM_UDID"` run by the lease's command keeps that connection open
-  while the daemon works on the sim.
+- that lease is the only live one; or, while several leases are live, the
+  call is one of those behind argent's accessibility tree (below) and a
+  process of that lease is connected to the daemon.
 
-Everything else stays as above. While several leases are live, the daemon
-reaches a leased sim only for a client inside that sim's lease: a call it
-makes for a session outside the lease (another agent's request with a stale
-UDID, or its own preparation of every booted sim, such as `simctl spawn UDID
-launchctl setenv DYLD_INSERT_LIBRARIES …`) is refused and logged like any
-other. With one live lease, the daemon reaches its sim for any client, as a
-session that drives argent from outside its lease (an MCP server the agent
-started outside `sim-lease run`) cannot be told apart from another one.
+With several live leases, only these calls can get through:
+
+- `simctl spawn UDID defaults write com.apple.Accessibility FLAG -bool true`,
+  for `AutomationEnabled`, `AccessibilityEnabled` and
+  `ApplicationAccessibilityEnabled`;
+- `simctl spawn UDID defaults read com.apple.Accessibility KEY`,
+  `simctl spawn UDID launchctl list` and `simctl spawn UDID launchctl getenv
+  NAME`;
+- `simctl spawn UDID PATH ARG...`, where PATH is `bin/darwin/ax-service` or
+  `bin/darwin/tvos-ax-service` of the daemon's own argent package (resolved,
+  not a symlink).
+
+and only while a process of the lease, its `sim-lease` process or a
+descendant (the daemon left out), has a TCP connection open to one of the
+daemon's listening ports (read with `/usr/sbin/lsof` and `/usr/bin/pgrep -a
+-P` on macOS; on Linux, from `/proc`). Connections the daemon opens itself,
+for example to Metro or an app's debugger, do not count. Argent's
+command-line client and its MCP server hand each tool call to the daemon over
+HTTP on 127.0.0.1 and wait for the answer, so `argent run describe --udid
+"$SIM_UDID"` run by the lease's command keeps that connection open while the
+daemon works on the sim.
+
+That window is wider than one request. The guard sees connections, not
+requests: an idle connection a client keeps open for its next call (HTTP
+keep-alive, a second or more after each answer; for an MCP server, as long as
+it keeps one open) counts too. While it is open, the daemon's accessibility
+calls on that lease's sim get through whoever asked for them, another
+session's request with a stale UDID included. Everything else stays refused
+then: the devtools setup (`simctl spawn UDID launchctl setenv
+DYLD_INSERT_LIBRARIES …`, which every daemon does on each booted sim), other
+programs, other subcommands (`boot`, `shutdown`, `install`, `uninstall`,
+`rename`, …), and every call on another lease's sim. Refused calls are logged
+like any other.
+
+With one live lease, the daemon reaches its sim for any client and any call
+but `erase` and `delete`, as a session that drives argent from outside its
+lease (an MCP server the agent started outside `sim-lease run`) cannot be told
+apart from another one.
+
+Argent run through bun is not recognized, and its calls on a leased sim are
+refused: with `bunx --bun` the daemon's executable is `bun`, not `node`, and a
+package that bun runs from its cache (`~/.bun/install/cache/…`) has no
+`/node_modules/` in its path. Install argent in the project's
+`node_modules` (`npm install` or `bun add`), and run its client without
+`--bun` (`npx argent …`, or plain `bunx argent …`), so that it starts the
+daemon with `node`.
 
 Each call let through is logged too, for audits: a `guard.log` line in the
 refusal format (time, lease token, PID and parent PID, command) with a fifth
@@ -243,7 +276,8 @@ does not imitate. A process of the same user can still pass on purpose, by
 running a copy of another program named `node` with that script path as its
 first argument, or by setting its process title to look like argent's command
 line; it then reaches only a running lease's sim (with several leases live,
-only while it is connected to a process of that lease), which it could reach
+only for the accessibility calls, while a process of that lease is connected
+to it), which it could reach
 anyway by reading the lease record's token (see below).
 
 The shims only see what goes through them. They guard shells whose `PATH`
