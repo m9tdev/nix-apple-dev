@@ -20,7 +20,7 @@ let
       echo '#!${bash}/bin/bash'
       echo '# sim-lease-guard: shim for xcrun and simctl'
       echo 'JQ=${jq}/bin/jq'
-      cat ${./sim-lease-guard.sh}
+      cat ${./sim-lease-protected.sh} ${./sim-lease-guard.sh}
     } >$out/libexec/sim-lease-guard
     chmod +x $out/libexec/sim-lease-guard
     ln -s ../libexec/sim-lease-guard $out/bin/xcrun
@@ -40,6 +40,7 @@ let
       SIMSLIM=${simslim}/bin/simslim
       readonly SIMSLIM
       GUARD_DIR=${guard}/bin
+      ${builtins.readFile ./sim-lease-protected.sh}
       ${builtins.readFile ./sim-lease.sh}
     '';
   };

@@ -31,17 +31,8 @@ CAPACITY_WAITING=0
 CURRENT_CLEANUP=slim
 UNDO_STOCK=0
 
-# Known non-pool devices. This list is additive: an environment variable can
-# protect more UDIDs, but cannot remove a built-in protection.
-PROTECTED_UDIDS=(
-  "EDD04C40-B5A6-4135-A2BB-19444D4E00B4" # GBO Wallet VM-test
-  "E1C0D127-94F5-4FF6-B9D8-400507B67947" # iPhone Duo base sim (not a pool member)
-)
-PROTECTED_EXTRA=${SIM_LEASE_PROTECTED_UDIDS:-}
-if [[ -n $PROTECTED_EXTRA ]]; then
-  read -r -a EXTRA_PROTECTED_UDIDS <<<"${PROTECTED_EXTRA//,/ }"
-  PROTECTED_UDIDS+=("${EXTRA_PROTECTED_UDIDS[@]}")
-fi
+# Known non-pool devices (PROTECTED_UDIDS, is_protected_udid) come from
+# sim-lease-protected.sh, which the packaging puts in front of this file.
 
 usage() {
   cat <<'EOF'
@@ -75,14 +66,6 @@ log() {
 die() {
   log "error: $*"
   exit 1
-}
-
-is_protected_udid() {
-  local candidate=${1^^} protected
-  for protected in "${PROTECTED_UDIDS[@]}"; do
-    [[ $candidate == "${protected^^}" ]] && return 0
-  done
-  return 1
 }
 
 assert_unprotected_udid() {
@@ -220,7 +203,8 @@ new_lease_token() {
 report_refusals() {
   local count
   [[ -n $CURRENT_TOKEN && -f $STATE_DIR/guard.log ]] || return 0
-  count=$(grep -cF -- "$CURRENT_TOKEN" "$STATE_DIR/guard.log" || true)
+  # Lines with a fifth field record calls the guard let through, not refusals.
+  count=$(grep -F -- "$CURRENT_TOKEN" "$STATE_DIR/guard.log" | grep -vcF -- $'\tallowed: ' || true)
   if [[ $count =~ ^[1-9][0-9]*$ ]]; then
     log "warning: refused $count simctl calls on this sim from outside the lease (see $STATE_DIR/guard.log)"
   fi
@@ -312,6 +296,8 @@ release_current() {
     if ! log "releasing $CURRENT_NAME ($CURRENT_UDID)"; then
       exec 1>/dev/null 2>&1
     fi
+    # The guard lets argent's daemon in only while the lease is running.
+    write_lease releasing
     if [[ $CURRENT_CLEANUP == stock ]]; then
       log "shutting down stock pool sim $CURRENT_UDID"
       assert_unprotected_udid "$CURRENT_UDID"

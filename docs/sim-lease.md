@@ -14,7 +14,8 @@ booting another simulator for every job:
 - stale leases are recovered through device-lock ownership; PID liveness is
   diagnostic and used for the `STALE` status label, not for mutation safety;
 - `xcrun` and `simctl` guard shims refuse simctl calls on a leased simulator
-  from outside its lease (see [Guard against use outside a lease](#guard-against-use-outside-a-lease)).
+  from outside its lease, except for argent's daemon working for that lease
+  (see [Guard against use outside a lease](#guard-against-use-outside-a-lease)).
 
 The tool is a plain Bash CLI. It does not depend on a particular CI system or
 automation tool. Packages are available for `aarch64-darwin`; Xcode and an
@@ -187,6 +188,98 @@ sim-lease-guard: use a pool simulator only inside 'sim-lease run -- COMMAND', th
 Refusals are appended to `$SIM_LEASE_STATE_DIR/guard.log`, and when a lease
 ends `sim-lease` warns how many calls on its sim were refused.
 
+### Argent's daemon
+
+[Argent](https://github.com/software-mansion/argent) (npm
+`@swmansion/argent`), a simulator automation tool, runs `xcrun simctl` from a
+long-lived daemon (`node …/node_modules/@swmansion/argent/dist/tool-server.cjs
+start`). The daemon outlives the lease it was started in and serves later
+ones, so its environment holds an earlier lease's `SIM_LEASE_TOKEN`, or none,
+and the guard would refuse every call it makes on the current lease's sim
+(for example `simctl spawn UDID defaults write com.apple.Accessibility
+AutomationEnabled -bool true`, behind its accessibility tree). One daemon also
+serves every session of the user, whichever lease they hold. The guard lets it
+through when all of these hold:
+
+- the process that ran the shim is argent's daemon: the executable file it
+  runs is named `node`, with symlinks resolved (on macOS, read with
+  `/usr/sbin/lsof`; on Linux, from `/proc`), and its first argument is an
+  absolute path to an existing regular file (not a symlink) whose directories
+  resolve to a path ending in
+  `/node_modules/@swmansion/argent/dist/tool-server.cjs` (read with
+  `/usr/bin/pgrep -alf` on macOS, split on spaces, so a path with spaces is not
+  recognized);
+- the call names a leased UDID (any case; not its pool name), that lease is
+  running (not still booting or already releasing: `sim-lease` is cleaning
+  the sim then), and the UDID is not protected (see below);
+- the subcommand is not `erase` or `delete`;
+- that lease is the only live one; or, while several leases are live, the
+  call is one of those behind argent's accessibility tree (below) and a
+  process of that lease is connected to the daemon.
+
+With several live leases, only these calls can get through:
+
+- `simctl spawn UDID defaults write com.apple.Accessibility FLAG -bool true`,
+  for `AutomationEnabled`, `AccessibilityEnabled` and
+  `ApplicationAccessibilityEnabled`;
+- `simctl spawn UDID defaults read com.apple.Accessibility KEY` and
+  `simctl spawn UDID launchctl list`;
+- `simctl spawn UDID PATH ARG...`, where PATH is `bin/darwin/ax-service` or
+  `bin/darwin/tvos-ax-service` of the daemon's own argent package (resolved,
+  not a symlink).
+
+and only while a process of the lease, its `sim-lease` process or a
+descendant (the daemon and its own descendants left out), has a TCP connection open to one of the
+daemon's listening ports (read with `/usr/sbin/lsof` and `/usr/bin/pgrep -a
+-P` on macOS; on Linux, from `/proc`). Connections the daemon opens itself,
+for example to Metro or an app's debugger, do not count. Argent's
+command-line client and its MCP server hand each tool call to the daemon over
+HTTP on 127.0.0.1 and wait for the answer, so `argent run describe --udid
+"$SIM_UDID"` run by the lease's command keeps that connection open while the
+daemon works on the sim.
+
+That window is wider than one request. The guard sees connections, not
+requests: an idle connection a client keeps open for its next call (HTTP
+keep-alive, a second or more after each answer; for an MCP server, as long as
+it keeps one open) counts too. While it is open, the daemon's accessibility
+calls on that lease's sim get through whoever asked for them, another
+session's request with a stale UDID included. Everything else stays refused
+then: the devtools setup (`simctl spawn UDID launchctl setenv
+DYLD_INSERT_LIBRARIES …`, which every daemon does on each booted sim, and the
+`launchctl getenv` calls around it), other
+programs, other subcommands (`boot`, `shutdown`, `install`, `uninstall`,
+`rename`, …), and every call on another lease's sim. Refused calls are logged
+like any other.
+
+With one live lease, the daemon reaches its sim for any client and any call
+but `erase` and `delete`, as a session that drives argent from outside its
+lease (an MCP server the agent started outside `sim-lease run`) cannot be told
+apart from another one.
+
+Argent run through bun is not recognized, and its calls on a leased sim are
+refused: with `bunx --bun` the daemon's executable is `bun`, not `node`, and a
+package that bun runs from its cache (`~/.bun/install/cache/…`) has no
+`/node_modules/` in its path. Install argent in the project's
+`node_modules` (`npm install` or `bun add`), and run its client without
+`--bun` (`npx argent …`, or plain `bunx argent …`), so that it starts the
+daemon with `node`.
+
+Each call let through is logged too, for audits: a `guard.log` line in the
+refusal format (time, lease token, PID and parent PID, command) with a fifth
+field, `allowed: argent daemon EXECUTABLE SCRIPT`, followed by `for client
+PID N in this lease` when a client inside the lease let it through. The
+release report counts only refusals.
+
+No environment variable is trusted to identify the daemon: any process can set
+one. The check goes by what the calling process runs, which a mistaken caller
+does not imitate. A process of the same user can still pass on purpose, by
+running a copy of another program named `node` with that script path as its
+first argument, or by setting its process title to look like argent's command
+line; it then reaches only a running lease's sim (with several leases live,
+only for the accessibility calls, while a process of that lease is connected
+to it), which it could reach
+anyway by reading the lease record's token (see below).
+
 The shims only see what goes through them. They guard shells whose `PATH`
 finds them first: inside `sim-lease run` always, and elsewhere when the package
 is installed in the user's Nix profile and that profile's `bin` comes before
@@ -228,8 +321,9 @@ SIM_LEASE_PROTECTED_UDIDS='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA,BBBBBBBB-BBBB-BB
 ```
 
 The variable is additive and cannot remove built-in protections. For a permanent
-site list, add full UDIDs to `PROTECTED_UDIDS` near the top of
-`pkgs/sim-lease.sh` and rebuild. Find a device's full UDID with
+site list, add full UDIDs to `PROTECTED_UDIDS` in
+`pkgs/sim-lease-protected.sh` (shared by `sim-lease` and its guard shims) and
+rebuild. Find a device's full UDID with
 `xcrun simctl list devices --json`; do not use a name or short prefix as the
 protection key.
 
@@ -381,7 +475,7 @@ store-path dependency is not installed as a profile command and has no separate 
 
 The tests run against fake `xcrun`, `simslim` and `plutil` commands, so they
 need no simulator and also run on Linux. From a checkout, with bash, coreutils,
-util-linux (`flock`) and jq (and shellcheck, if installed):
+util-linux (`flock`), jq and python3 (and shellcheck, if installed):
 
 ```sh
 bash tests/sim-lease-local.sh
