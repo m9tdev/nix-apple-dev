@@ -28,7 +28,9 @@ LEASE_PID=
 HOLDER=
 DAEMON=
 cleanup() {
-  touch "$TMP/go" "$TMP/go-8" "$TMP/go-9" "$TMP/fake/resume" 2>/dev/null || true
+  touch "$TMP/go" "$TMP/go-8" "$TMP/q9/go" "$TMP/q10/go" "$TMP/fake/resume" 2>/dev/null || true
+  [[ ! -f $TMP/bg.pids ]] || xargs kill <"$TMP/bg.pids" 2>/dev/null || true
+  [[ ! -f $TMP/q9/daemon.pid ]] || kill "$(cat "$TMP/q9/daemon.pid")" 2>/dev/null || true
   [[ -z $HOLDER ]] || kill "$HOLDER" 2>/dev/null || true
   [[ -z $DAEMON ]] || kill "$DAEMON" 2>/dev/null || true
   if [[ -n $LEASE_PID ]]; then
@@ -482,28 +484,39 @@ grep -q 'refused 1 simctl calls on this sim from outside the lease' "$TMP/lease-
   fail "the release report miscounted refusals: $(cat "$TMP/lease-8.out")"
 [[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
 
-# 9. Replay of a real session: argent's daemon outside any lease, while two
-#    leases run. An agent drives its leased sim from inside its lease with
-#    argent's command-line client (`argent run describe --udid $SIM_UDID`, run
-#    by the lease's command). The client sends each tool call to the daemon
-#    over HTTP on 127.0.0.1 and waits; the daemon runs the simctl calls, for
-#    describe `simctl spawn UDID defaults write com.apple.Accessibility
-#    AutomationEnabled -bool true`. Every daemon also prepares each booted sim
-#    for its native devtools on its own (`simctl spawn UDID launchctl setenv
-#    DYLD_INSERT_LIBRARIES ...`), whoever asked. The daemon may work on a sim
-#    for a client inside that sim's lease, and on nothing else that is leased.
+# 9-10. Replays of real sessions: argent's daemon, outside the lease or a
+#    child of the lease's command, while two leases run. An agent drives its
+#    leased sim from inside its lease with argent's command-line client
+#    (`argent run describe --udid $SIM_UDID`, run by the lease's command). The
+#    client sends each tool call to the daemon over HTTP on 127.0.0.1 and
+#    waits; the daemon runs the simctl calls, for describe `simctl spawn UDID
+#    defaults write com.apple.Accessibility AutomationEnabled -bool true` and
+#    its ax-service binary. Every daemon also prepares each booted sim for its
+#    native devtools on its own (`simctl spawn UDID launchctl setenv
+#    DYLD_INSERT_LIBRARIES ...`), whoever asked. While several leases run, the
+#    daemon may make the accessibility calls on a sim for a client inside that
+#    sim's lease, and nothing else on a leased sim.
 #    The stand-in daemon is a copy of python3 named `node`, at argent's path,
-#    that runs one simctl call per connection, with the guard first on PATH
-#    and an earlier lease's token; the stand-in client is a bash script.
+#    that runs one simctl call per connection (or, for `@connect PORT_FILE`,
+#    opens a connection of its own and keeps it, as argent does to Metro), with
+#    the guard first on PATH and an earlier lease's token. The stand-in client
+#    is a bash script; listener.py accepts connections and keeps them.
 PYTHON=$(command -v python3) || fail 'python3 is needed for the argent daemon stand-in'
 PYTHON=$(readlink -f "$PYTHON")
 [[ $(head -c 2 "$PYTHON") != '#!' ]] || fail "python3 is a script, not an executable: $PYTHON"
-mkdir -p "$TMP/py-bin" "$TMP/q9"
+mkdir -p "$TMP/py-bin" "$TMP/q9" "$TMP/q10"
 cp "$PYTHON" "$TMP/py-bin/node"
-SEAL_SCRIPT=$TMP/seal/node_modules/@swmansion/argent/dist/tool-server.cjs
-mkdir -p "${SEAL_SCRIPT%/*}"
+SEAL_PKG=$TMP/seal/node_modules/@swmansion/argent
+SEAL_SCRIPT=$SEAL_PKG/dist/tool-server.cjs
+AX_SERVICE=$SEAL_PKG/bin/darwin/ax-service
+OTHER_AX_SERVICE=$TMP/project/node_modules/@swmansion/argent/bin/darwin/ax-service
+mkdir -p "${SEAL_SCRIPT%/*}" "${AX_SERVICE%/*}" "${OTHER_AX_SERVICE%/*}"
+: >"$AX_SERVICE"
+: >"$OTHER_AX_SERVICE"
 cat >"$SEAL_SCRIPT" <<'PY'
 import os, socket, subprocess, sys, threading
+
+own = []
 
 def serve(conn):
     with conn:
@@ -514,6 +527,11 @@ def serve(conn):
                 return
             data += chunk
         args = data[:-1].decode().split("\x1f")
+        if args[0] == "@connect":
+            with open(args[1]) as port_file:
+                own.append(socket.create_connection(("127.0.0.1", int(port_file.read()))))
+            conn.sendall(b"0\n")
+            return
         done = subprocess.run(["xcrun", "simctl", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         conn.sendall(b"%d\n" % done.returncode + done.stdout)
 
@@ -527,6 +545,19 @@ while True:
     conn, _ = server.accept()
     threading.Thread(target=serve, args=(conn,), daemon=True).start()
 PY
+cat >"$TMP/listener.py" <<'PY'
+import os, socket, sys
+
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(("127.0.0.1", 0))
+server.listen(16)
+with open(sys.argv[1] + ".tmp", "w") as port_file:
+    port_file.write("%d\n" % server.getsockname()[1])
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+held = []
+while True:
+    held.append(server.accept()[0])
+PY
 cat >"$TMP/argent-cli" <<'SH'
 # argent-cli PORT_FILE ARG...: ask the daemon to run `xcrun simctl ARG...`;
 # print what it printed and exit with its status.
@@ -538,20 +569,32 @@ IFS= read -r rc <&3
 cat <&3
 exit "$rc"
 SH
-env SIM_LEASE_TOKEN=0123456789abcdef0123456789abcdef PATH="$GUARDED_PATH" \
-  "$TMP/py-bin/node" "$SEAL_SCRIPT" "$TMP/argent-port" >"$TMP/daemon.out" 2>&1 &
-DAEMON=$!
-for _ in $(seq 100); do
-  [[ -e $TMP/argent-port ]] && break
-  sleep 0.1
-done
-[[ -e $TMP/argent-port ]] || fail "the argent daemon stand-in did not start: $(cat "$TMP/daemon.out")"
-
-# The lease's command runs each queued command file, as an agent's loop does.
-PATH=$GUARDED_PATH "$SIM_LEASE" run -- sh -c '
-  q="'"$TMP"'/q9"
-  echo "$SIM_UDID" >"'"$TMP"'/ready-9"
-  while [ ! -e "'"$TMP"'/go-9" ]; do
+cat >"$TMP/hold" <<'SH'
+# hold PORT_FILE READY: open a connection to the port and keep it open.
+exec 3<>"/dev/tcp/127.0.0.1/$(cat "$1")"
+touch "$2"
+exec sleep 600
+SH
+# The lease's command: it runs each queued command file, as an agent's loop
+# does, and starts each queued *.bg file in the background, where it stays a
+# child of the command. With $START_DAEMON set, it first starts the daemon
+# stand-in itself, as argent's client or MCP server does when none runs.
+# lease_command Q
+lease_command() {
+  printf '%s\n' '
+  q='"$1"'
+  if [ -n "${START_DAEMON:-}" ]; then
+    SIM_LEASE_TOKEN=0123456789abcdef0123456789abcdef "'"$TMP"'/py-bin/node" "'"$SEAL_SCRIPT"'" "$q/argent-port" >"$q/daemon.out" 2>&1 &
+    echo $! >"$q/daemon.pid"
+  fi
+  echo "$SIM_UDID" >"$q/ready"
+  while [ ! -e "$q/go" ]; do
+    for f in "$q"/*.bg; do
+      [ -e "$f" ] || continue
+      mv "$f" "$f.run"
+      bash "$f.run" &
+      echo $! >>"'"$TMP"'/bg.pids"
+    done
     for f in "$q"/*.cmd; do
       [ -e "$f" ] || continue
       n=${f%.cmd}
@@ -561,56 +604,120 @@ PATH=$GUARDED_PATH "$SIM_LEASE" run -- sh -c '
       mv "$n.tmp" "$n.rc"
     done
     sleep 0.1
-  done' >"$TMP/lease-9.out" 2>&1 &
-LEASE_PID=$!
-for _ in $(seq 100); do
-  [[ -e $TMP/ready-9 ]] && break
-  kill -0 "$LEASE_PID" 2>/dev/null || fail "the third lease ended early: $(cat "$TMP/lease-9.out")"
-  sleep 0.1
-done
-LEASED=$(cat "$TMP/ready-9") || fail "the third lease did not start: $(cat "$TMP/lease-9.out")"
-OTHER_POOL=$IPHONE_2
-[[ $LEASED == "$IPHONE_1" ]] || OTHER_POOL=$IPHONE_1
-TOKEN_9=$(jq -r .token "$TMP/state/pool-test-/leases/$LEASED")
-
-# in_lease ARG...: argent's client, run by the lease's command, asks the daemon
-# for `simctl ARG...`. Sets OUT and RC.
-N9=0
-in_lease() {
-  local cmd
-  N9=$((N9 + 1))
-  printf -v cmd '%q ' bash "$TMP/argent-cli" "$TMP/argent-port" "$@"
-  printf '%s\n' "$cmd" >"$TMP/q9/$N9.tmp"
-  mv "$TMP/q9/$N9.tmp" "$TMP/q9/$N9.cmd"
-  for _ in $(seq 200); do
-    [[ -e $TMP/q9/$N9.rc ]] && break
+  done'
+}
+# start_lease Q: a real lease running lease_command Q. Sets LEASE_PID, LEASED,
+# OTHER_POOL (the other pool sim) and LEASE_TOKEN.
+start_lease() {
+  local q=$1
+  PATH=$GUARDED_PATH "$SIM_LEASE" run -- sh -c "$(lease_command "$q")" >"$q/lease.out" 2>&1 &
+  LEASE_PID=$!
+  for _ in $(seq 100); do
+    [[ -e $q/ready ]] && break
+    kill -0 "$LEASE_PID" 2>/dev/null || fail "a lease ended early: $(cat "$q/lease.out")"
     sleep 0.1
   done
-  [[ -e $TMP/q9/$N9.rc ]] || fail "the lease's command did not run $*: $(cat "$TMP/lease-9.out")"
-  OUT=$(cat "$TMP/q9/$N9.out")
-  RC=$(cat "$TMP/q9/$N9.rc")
+  LEASED=$(cat "$q/ready") || fail "a lease did not start: $(cat "$q/lease.out")"
+  OTHER_POOL=$IPHONE_2
+  [[ $LEASED == "$IPHONE_1" ]] || OTHER_POOL=$IPHONE_1
+  LEASE_TOKEN=$(jq -r .token "$TMP/state/pool-test-/leases/$LEASED")
 }
-# from_outside ARG...: the same, from a session outside any lease.
+# wait_for FILE: FILE appears within 10 s.
+wait_for() {
+  for _ in $(seq 100); do
+    [[ -e $1 ]] && return 0
+    sleep 0.1
+  done
+  fail "$1 did not appear"
+}
+# in_lease ARG...: argent's client, run by the lease's command (queue $Q),
+# asks the daemon for `simctl ARG...`. Sets OUT and RC.
+N=0
+in_lease() {
+  local cmd
+  N=$((N + 1))
+  printf -v cmd '%q ' bash "$TMP/argent-cli" "$Q/argent-port" "$@"
+  printf '%s\n' "$cmd" >"$Q/$N.tmp"
+  mv "$Q/$N.tmp" "$Q/$N.cmd"
+  for _ in $(seq 200); do
+    [[ -e $Q/$N.rc ]] && break
+    sleep 0.1
+  done
+  [[ -e $Q/$N.rc ]] || fail "the lease's command did not run $*: $(cat "$Q/lease.out")"
+  OUT=$(cat "$Q/$N.out")
+  RC=$(cat "$Q/$N.rc")
+}
+# in_lease_bg COMMAND...: the lease's command starts COMMAND in the background.
+in_lease_bg() {
+  N=$((N + 1))
+  printf '%q ' "$@" >"$Q/$N.tmp"
+  mv "$Q/$N.tmp" "$Q/$N.bg"
+}
+# from_outside ARG...: the same request, from a session outside any lease.
 from_outside() {
-  outside bash "$TMP/argent-cli" "$TMP/argent-port" "$@"
+  outside bash "$TMP/argent-cli" "$Q/argent-port" "$@"
+}
+# expect_77 WHAT: the last call was refused by the guard.
+expect_77() {
+  [[ $RC -eq 77 ]] || fail "$1 was not refused ($RC): $OUT"
+  grep -q 'sim-lease-guard: refusing' <<<"$OUT" || fail "$1: no clear refusal message: $OUT"
+}
+end_lease() {
+  touch "$Q/go"
+  wait "$LEASE_PID" || fail "a lease failed: $(cat "$Q/lease.out")"
+  LEASE_PID=
+}
+kill_bg() {
+  [[ -f $TMP/bg.pids ]] || return 0
+  xargs kill <"$TMP/bg.pids" 2>/dev/null || true
+  rm -f "$TMP/bg.pids"
 }
 DESCRIBE=(defaults write com.apple.Accessibility AutomationEnabled -bool true)
-NATIVE_DEVTOOLS=(launchctl setenv DYLD_INSERT_LIBRARIES "$TMP/seal/node_modules/@swmansion/argent/dylibs/libArgentInjectionBootstrap.dylib")
+AX_SPAWN=("$AX_SERVICE" --socket /tmp/argent-ax.sock --timeout 3600)
+NATIVE_DEVTOOLS=(launchctl setenv DYLD_INSERT_LIBRARIES "$SEAL_PKG/dylibs/libArgentInjectionBootstrap.dylib")
+
+# 9. The daemon is a child of the lease's command: the lease's own client
+#    started it (argent's MCP server and client start it detached, but it
+#    stays their child), with an earlier token than this lease's.
+Q=$TMP/q9
+fake_lease "$IPHONE_2" '{name: "pool-test-other", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
+START_DAEMON=1 start_lease "$Q"
+[[ $LEASED == "$IPHONE_1" ]] || fail "the lease did not take the free sim: $LEASED"
+wait_for "$Q/argent-port"
+DAEMON=$(cat "$Q/daemon.pid")
+in_lease spawn "$LEASED" "${DESCRIBE[@]}"
+[[ $RC -eq 0 ]] || fail "argent's describe was refused from inside the lease that started the daemon: $OUT"
+CLIENT=$(grep -F $'\tsimctl spawn '"$LEASED"$'\tallowed: ' "$TMP/state/guard.log" | sed -n 's/.* for client PID \([0-9]*\) in this lease$/\1/p' | tail -n 1)
+[[ -n $CLIENT && $CLIENT != "$DAEMON" ]] || fail "the call was not let through for a client other than the daemon: $(cat "$TMP/state/guard.log")"
+end_lease
+kill "$DAEMON"
+DAEMON=
+drop_fake_lease "$IPHONE_2"
+
+# 10. The daemon runs outside any lease (started by a session before).
+Q=$TMP/q10
+env SIM_LEASE_TOKEN=0123456789abcdef0123456789abcdef PATH="$GUARDED_PATH" \
+  "$TMP/py-bin/node" "$SEAL_SCRIPT" "$Q/argent-port" >"$TMP/daemon.out" 2>&1 &
+DAEMON=$!
+wait_for "$Q/argent-port"
+start_lease "$Q"
 : >"$XCRUN_TRACE"
 
-# 9a. One lease: describe reaches the sim.
+# 10a. One lease: describe reaches the sim, and so does the devtools setup.
 in_lease spawn "$LEASED" "${DESCRIBE[@]}"
 [[ $RC -eq 0 ]] || fail "argent's describe from inside the only lease was refused: $OUT"
+in_lease spawn "$LEASED" "${NATIVE_DEVTOOLS[@]}"
+[[ $RC -eq 0 ]] || fail "argent's devtools setup on the only lease was refused: $OUT"
 
-# 9b. Another lease runs too, as when the calls were refused.
+# 10b. Another lease runs too, as when the calls were refused.
 fake_lease "$OTHER_POOL" '{name: "pool-test-other", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
 in_lease spawn "$LEASED" "${DESCRIBE[@]}"
 [[ $RC -eq 0 ]] || fail "argent's describe from inside a lease was refused while another lease runs: $OUT"
 grep -qxF "simctl spawn $LEASED ${DESCRIBE[*]}" "$XCRUN_TRACE" || fail "argent's describe did not reach the leased sim"
-in_lease spawn "$LEASED" "${NATIVE_DEVTOOLS[@]}"
-[[ $RC -eq 0 ]] || fail "argent's devtools setup asked from inside a lease was refused: $OUT"
-grep -E $'\t'"$TOKEN_9"$'\tpid=[0-9]+ ppid='"$DAEMON"$'\tsimctl spawn '"$LEASED"$'\tallowed: argent daemon '"$TMP/py-bin/node $SEAL_SCRIPT"' for client PID [0-9]+ in this lease$' \
+grep -E $'\t'"$LEASE_TOKEN"$'\tpid=[0-9]+ ppid='"$DAEMON"$'\tsimctl spawn '"$LEASED"$'\tallowed: argent daemon '"$TMP/py-bin/node $SEAL_SCRIPT"' for client PID [0-9]+ in this lease$' \
   "$TMP/state/guard.log" >/dev/null || fail "the call let through is not logged with its client: $(cat "$TMP/state/guard.log")"
+in_lease spawn "$LEASED" "${AX_SPAWN[@]}"
+[[ $RC -eq 0 ]] || fail "argent's ax-service from inside a lease was refused while another lease runs: $OUT"
 # ... but not for a client outside the lease (another session's daemon
 # preparing every booted sim, or a stale UDID), not on the other lease's sim,
 # not to erase it, and not on a protected sim even if a lease record names it.
@@ -619,33 +726,77 @@ expect_refused "argent's daemon on a lease's sim for a client outside it"
 from_outside spawn "$LEASED" "${DESCRIBE[@]}"
 expect_refused "argent's describe for a client outside the lease"
 in_lease spawn "$OTHER_POOL" "${DESCRIBE[@]}"
-[[ $RC -eq 77 ]] || fail "argent's describe on another lease's sim was not refused ($RC): $OUT"
-grep -q 'sim-lease-guard: refusing' <<<"$OUT" || fail "argent on another lease's sim: no clear refusal message: $OUT"
+expect_77 "argent's describe on another lease's sim"
 in_lease erase "$LEASED"
-[[ $RC -eq 77 ]] || fail "argent's erase from inside the lease was not refused ($RC): $OUT"
+expect_77 "argent's erase from inside the lease"
 for udid in "$GBO" "$DUO_BASE"; do
   jq -n --arg udid "$udid" --argjson pid "$LEASE_PID" \
     '{udid: $udid, pid: $pid, name: "pool-test-iphone-1", state: "running", token: "0badc0de0badc0de0badc0de0badc0de"}' \
     >"$TMP/state/pool-test-/leases/$udid"
   in_lease spawn "$udid" "${DESCRIBE[@]}"
-  [[ $RC -eq 77 ]] || fail "argent on protected $udid was not refused ($RC): $OUT"
+  expect_77 "argent on protected $udid"
   rm -f "$TMP/state/pool-test-/leases/$udid"
 done
+
+# 10c. With several leases live, a client inside the lease gets only the
+#      accessibility calls: not the devtools setup, other programs, another
+#      package's ax-service, or other subcommands.
+in_lease spawn "$LEASED" "${NATIVE_DEVTOOLS[@]}"
+expect_77 "argent's devtools setup while another lease runs"
+in_lease spawn "$LEASED" /bin/sh -c true
+expect_77 'argent spawning another program while another lease runs'
+in_lease spawn "$LEASED" "$OTHER_AX_SERVICE" --socket /tmp/argent-ax.sock
+expect_77 "another argent package's ax-service while another lease runs"
+in_lease uninstall "$LEASED" com.example.holder
+expect_77 'argent uninstalling while another lease runs'
+
+# 10d. Connections that are not a request to the daemon do not count: one
+#      the daemon opens to a server inside the lease (as it does to Metro),
+#      and one a process of the lease holds to a server the daemon also
+#      talks to.
+in_lease_bg "$PYTHON" "$TMP/listener.py" "$TMP/metro-port"
+wait_for "$TMP/metro-port"
+from_outside @connect "$TMP/metro-port"
+[[ $RC -eq 0 ]] || fail "the daemon did not connect to the server in the lease: $OUT"
+from_outside spawn "$LEASED" "${DESCRIBE[@]}"
+expect_refused "argent's describe for an outside client while the daemon talks to a server in the lease"
+"$PYTHON" "$TMP/listener.py" "$TMP/shared-port" &
+echo $! >>"$TMP/bg.pids"
+wait_for "$TMP/shared-port"
+in_lease_bg bash "$TMP/hold" "$TMP/shared-port" "$TMP/shared-held"
+wait_for "$TMP/shared-held"
+from_outside @connect "$TMP/shared-port"
+[[ $RC -eq 0 ]] || fail "the daemon did not connect to the shared server: $OUT"
+from_outside spawn "$LEASED" "${DESCRIBE[@]}"
+expect_refused "argent's describe for an outside client while the lease and the daemon talk to one server"
+
+# 10e. A client of the lease holds a connection to the daemon open (an HTTP
+#      keep-alive), while the daemon works for a client outside the lease:
+#      only the accessibility calls can get through in that window.
+in_lease_bg bash "$TMP/hold" "$Q/argent-port" "$TMP/client-held"
+wait_for "$TMP/client-held"
+for call in "shutdown $LEASED" "boot $LEASED" "uninstall $LEASED com.example.holder" \
+  "rename $LEASED renamed" "spawn $LEASED ${NATIVE_DEVTOOLS[*]}" "spawn $OTHER_POOL ${DESCRIBE[*]}"; do
+  read -r -a words <<<"$call"
+  from_outside "${words[@]}"
+  expect_refused "argent's $call for an outside client while a client of the lease holds a connection"
+done
+kill_bg
+
 # A sim no lease holds is not guarded, for argent as for anyone: the call
 # passes through, and nothing is logged as let through for argent.
 in_lease spawn "$OTHER" "${DESCRIBE[@]}"
 [[ $RC -eq 0 ]] || fail "argent on a sim no lease holds was refused: $OUT"
 grep -qF $'\tsimctl spawn '"$OTHER"$'\t' "$TMP/state/guard.log" && fail "a call on a sim no lease holds was logged: $(cat "$TMP/state/guard.log")"
 if grep -vE '^simctl list ' "$XCRUN_TRACE" |
-  grep -vxF -e "simctl spawn $LEASED ${DESCRIBE[*]}" -e "simctl spawn $LEASED ${NATIVE_DEVTOOLS[*]}" -e "simctl spawn $OTHER ${DESCRIBE[*]}" | grep -q .; then
+  grep -vxF -e "simctl spawn $LEASED ${DESCRIBE[*]}" -e "simctl spawn $LEASED ${NATIVE_DEVTOOLS[*]}" \
+    -e "simctl spawn $LEASED ${AX_SPAWN[*]}" -e "simctl spawn $OTHER ${DESCRIBE[*]}" | grep -q .; then
   fail "a refused argent call reached xcrun: $(cat "$XCRUN_TRACE")"
 fi
 drop_fake_lease "$OTHER_POOL"
-touch "$TMP/go-9"
-wait "$LEASE_PID" || fail "the third lease failed: $(cat "$TMP/lease-9.out")"
-LEASE_PID=
-grep -q 'refused 3 simctl calls on this sim from outside the lease' "$TMP/lease-9.out" ||
-  fail "the release report miscounted refusals: $(cat "$TMP/lease-9.out")"
+end_lease
+grep -q 'refused 14 simctl calls on this sim from outside the lease' "$Q/lease.out" ||
+  fail "the release report miscounted refusals: $(grep refused "$Q/lease.out")"
 kill "$DAEMON"
 DAEMON=
 [[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
