@@ -545,6 +545,13 @@ class Build:
             ["clang", "-print-resource-dir"], stdout=subprocess.PIPE, text=True).stdout.strip()
         self.skip = tuple(sorted({os.path.join(q, "") for p in (self.devdir, self.sdkroot, resource_dir, self.toolchain_include)
                                   if p for q in (os.path.abspath(p), os.path.realpath(p))}))
+        hdr = os.path.join(self.toolchain, "usr/lib/swift/swiftToCxx/_SwiftCxxInteroperability.h")
+        if self.config == "Debug" and os.path.exists(hdr):
+            with open(hdr, errors="replace") as f:
+                if "SWIFT_CXX_INTEROP_USED_THUNKS" not in f.read():
+                    log("warning: %s predates this flake's Debug fix of Swift's C++ interop header; Swift"
+                        " modules with C++ interop (Nitro) fail with 'recursive template instantiation'."
+                        " Build the SDK again (apple-dev-setup)." % self.devdir)
         self.projects = []
         self.targets = {}
         for proj in sorted(glob.glob(os.path.join(self.ws, "*.xcodeproj"))) + sorted(glob.glob(os.path.join(self.ws, "Pods/*.xcodeproj"))):
