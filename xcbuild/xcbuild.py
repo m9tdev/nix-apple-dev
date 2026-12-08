@@ -463,6 +463,19 @@ class Steps:
             with open(self.journal, "a", encoding="utf-8", errors="surrogateescape") as f:
                 f.write("".join(k + "\n" for k in keys))
 
+    def rewritten(self, under):
+        """Outputs under a directory that this build changed after their steps (the app's
+        signature rewrites its executable): what the record expects of them now, so the
+        steps stay up to date. Only steps of this build, which are up to date or just ran."""
+        under = os.path.join(under, "")
+        with self.lock:
+            for k, rec in self.db.items():
+                if k not in self.seen:
+                    continue
+                for o in rec.get("out") or {}:
+                    if o.startswith(under):
+                        rec["out"][o] = output_sig(o)
+
     def outputs(self, key):
         with self.lock:
             return list((self.db.get(key) or {}).get("out") or {})
@@ -1354,12 +1367,14 @@ class Build:
             self.build_phases(t, s, typ, wrap)
             # objects of removed sources: out of the record and off the disk
             remove_objects(self.steps.prune(), s.get("TARGET_TEMP_DIR"))
+            if wrap and typ in WRAPPER_TYPES:
+                self.info_plist(t, s, wrap)
+                if typ.endswith("application") and self.platform == "iphonesimulator":
+                    self.sign_for_simulator(s, wrap)
+                    # the signature rewrote the executable the link step wrote: not a reason to relink
+                    self.steps.rewritten(wrap)
         finally:
             self.steps.save()
-        if wrap and typ in WRAPPER_TYPES:
-            self.info_plist(t, s, wrap)
-            if typ.endswith("application") and self.platform == "iphonesimulator":
-                self.sign_for_simulator(s, wrap)
         log("  done %s in %.1fs" % (name, time.time() - t0))
 
     def build_phases(self, t, s, typ, wrap):
