@@ -201,6 +201,17 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
   `hermes-compiler` Linux build of the same version (the macOS binary is kept
   as `hermesc.macos`). Every build checks the versions again and redoes the
   link if it is missing or points elsewhere (a moved project).
+- Swift macro plugins that a pod names by path (`-load-plugin-executable`) and
+  that are macOS binaries are replaced by the Linux build that the same npm
+  package ships as an optional dependency (`expo-modules-macros` ->
+  `@expo/modules-macros-linux-x64`).
+- macOS's file system ignores case and Linux's doesn't. Includes such as
+  `<endian.h>` (the SDK's `Endian.h`) or `<openssl/crypto.h>` (a pod's
+  `OpenSSL.framework`) find their file through lowercase links in directories
+  searched last, as they do on macOS.
+- The SDK is Xcode 27.0's. Code that needs the 27.1 SDK but tests only the
+  Swift version (Expo SDK 58's dev launcher: `compiler(>=6.4)` around iOS 27.1
+  API; both Xcodes have Swift 6.4) doesn't compile against it.
 - If the Linux ibtool can't compile a launch storyboard, the app gets a plain
   `UILaunchScreen`, and an icon set without images gives no icon, as in Xcode.
 - Old copies in `~/.local/bin` (xtool, ipsw) or `~/pymobile3-venv`, from an
