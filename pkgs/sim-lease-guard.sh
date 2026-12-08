@@ -5,8 +5,10 @@
 # any process that does not hold that lease, and the ambiguous `booted` and
 # `all` simctl targets while any lease is live. It refuses every call that
 # names a protected simulator (sim-lease-protected.sh), by UDID or by name,
-# whatever the lease state. Everything else is handed unchanged to the next
-# xcrun (or xcodebuild) on PATH.
+# whatever the lease state, unless the call uses the protected device set
+# (--set) from outside any lease. It refuses every use of the protected set
+# from inside a lease. Everything else is handed unchanged to the next xcrun
+# (or xcodebuild) on PATH.
 #
 # A lease is held by the process tree of `sim-lease run`: it exports
 # SIM_LEASE_TOKEN, which matches the token in its lease record. This guards
@@ -141,8 +143,19 @@ refuse_ambiguous() {
 refuse_protected() {
   local command=$1 target=$2
   record_refusal - "$command"
-  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call may name it, inside or outside a lease."
-  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports."
+  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call on the default device set may name it, inside or outside a lease."
+  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports. Protected simulators are used by hand, outside any lease, with 'xcrun simctl --set $PROTECTED_SET ...'."
+  exit 77
+}
+
+# refuse_protected_set SUBCOMMAND: a leased command (one with a lease token)
+# named the protected device set. Its sims belong to no lease, and nothing run
+# inside a lease may reach them, whatever the target.
+refuse_protected_set() {
+  local subcommand=$1
+  record_refusal "${SIM_LEASE_TOKEN:-}" "simctl --set $PROTECTED_SET $subcommand (protected device set)"
+  guard_log "refusing 'simctl --set ... $subcommand': $PROTECTED_SET is the protected device set, and a command inside a sim-lease lease must not use it."
+  guard_log "inside 'sim-lease run', use the leased pool simulator through SIM_UDID; protected simulators are used by hand, outside any lease."
   exit 77
 }
 
@@ -417,10 +430,18 @@ argent_allowed() {
 # check_simctl ARG...: the arguments after `simctl`.
 check_simctl() {
   local -a args=("$@") targets=()
-  local i=0 subcommand='' arg index all_targets=0
+  local i=0 subcommand='' arg index all_targets=0 set_path='' protected_set=0
   while ((i < ${#args[@]})); do
     case ${args[i]} in
-      --set | --profiles) i=$((i + 2)) ;;
+      --set)
+        set_path=${args[i + 1]:-}
+        i=$((i + 2))
+        ;;
+      --set=*)
+        set_path=${args[i]#--set=}
+        i=$((i + 1))
+        ;;
+      --profiles) i=$((i + 2)) ;;
       -*) i=$((i + 1)) ;;
       *)
         subcommand=${args[i]}
@@ -429,6 +450,11 @@ check_simctl() {
         ;;
     esac
   done
+  if is_protected_set "$set_path"; then
+    protected_set=1
+    # Any use from inside a lease, a list included, whatever the lease state.
+    [[ -z ${SIM_LEASE_TOKEN:-} ]] || refuse_protected_set "${subcommand:-(none)}"
+  fi
   case $subcommand in
     '' | list | help | create | runtime) return 0 ;;
     # These take several devices; every other subcommand takes one device
@@ -449,12 +475,16 @@ check_simctl() {
     fi
   done
   ((${#targets[@]} > 0)) || return 0
-  # Protected sims first: refused whether or not any lease is live.
-  for arg in "${targets[@]}"; do
-    if is_protected_target "$arg"; then
-      refuse_protected "simctl $subcommand $arg" "$arg"
-    fi
-  done
+  # Protected sims first: refused whether or not any lease is live, except on
+  # the protected set itself, which only a caller outside any lease gets to
+  # (above): that is how people use them by hand.
+  if ((!protected_set)); then
+    for arg in "${targets[@]}"; do
+      if is_protected_target "$arg"; then
+        refuse_protected "simctl $subcommand $arg" "$arg"
+      fi
+    done
+  fi
   load_leases || return 0
 
   for arg in "${targets[@]}"; do

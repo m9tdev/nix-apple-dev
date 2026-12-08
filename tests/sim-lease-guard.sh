@@ -45,6 +45,8 @@ trap cleanup EXIT
 mkdir -p "$TMP/bin" "$TMP/state" "$TMP/fake/apps" "$TMP/fake/slim"
 export SIM_LEASE_PREFIX=pool-test-
 export SIM_LEASE_STATE_DIR=$TMP/state
+# No protected device set: these fakes model the default set only.
+export SIM_LEASE_PROTECTED_SET=$TMP/no-protected-set
 export SIM_LEASE_POLL_INTERVAL=0.2
 unset SIM_LEASE_POOL_SIZE SIM_LEASE_DUO_POOL_SIZE SIM_LEASE_DEVICE_TYPE SIM_LEASE_RUNTIME
 unset SIM_LEASE_MAX_BOOTED SIM_LEASE_PROTECTED_UDIDS SIM_LEASE_TOKEN SIM_UDID

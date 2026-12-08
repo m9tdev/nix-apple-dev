@@ -87,6 +87,11 @@ set_field() {
   mv "$(meta "$1").tmp" "$(meta "$1")"
 }
 state_of() { jq -r .state "$(meta "$1")"; }
+new_udid() {
+  local h
+  h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | tr a-f A-F)
+  printf '%s-%s-%s-%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:12:4}" "${h:16:4}" "${h:20:12}"
+}
 if [[ $sub != list && ${set_dir##*/} == "${SIM_LEASE_DEFAULT_SET##*/}" ]]; then
   for p in $FAKE_PROTECTED; do
     if [[ " ${*^^} " == *" $p "* ]]; then
@@ -125,7 +130,7 @@ case $sub in
     esac
     ;;
   create)
-    udid=$(tr a-z A-Z </proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)
+    udid=$(new_udid)
     mkdir -p "$set_dir/$udid/data"
     jq -n --arg u "$udid" --arg n "$1" --arg t "$2" --arg r "$3" \
       '{UDID: $u, name: $n, deviceType: $t, runtime: $r, state: "Shutdown"}' >"$(meta "$udid")"
@@ -134,7 +139,7 @@ case $sub in
   clone)
     need "$1"
     [[ $(state_of "$1") == Shutdown ]] || { echo "Unable to clone device in current state: $(state_of "$1")" >&2; exit 149; }
-    udid=$(tr a-z A-Z </proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)
+    udid=$(new_udid)
     cp -R "$set_dir/${1^^}" "$set_dir/$udid"
     set_field "$udid" UDID "$udid"
     set_field "$udid" name "$2"
@@ -320,6 +325,12 @@ grep -q 'protected device set' "$TMP/state/guard.log" || fail "refusal not logge
 xcrun simctl --set "$PROTECTED_SET" boot "$GBO"
 run_cmd "$SIM_LEASE" status
 grep -q '^Active (not Shutdown): 1 ' <<<"$OUT" || fail "protected-set boot not counted: $OUT"
+grep -q "^  GBO Wallet VM-test $GBO PROTECTED SET (never touched)\$" <<<"$OUT" ||
+  fail "status does not report the booted protected sim: $OUT"
+# With a cap of one, a run waits for it.
+run_cmd env SIM_LEASE_MAX_BOOTED=1 timeout 3 "$SIM_LEASE" run -- true
+[[ $RC -ne 0 ]] || fail "a run started past the cap"
+grep -q 'boot limit reached (1/1)' <<<"$OUT" || fail "a run did not wait for the cap: $OUT"
 xcrun simctl --set "$PROTECTED_SET" shutdown "$GBO"
 
 # 9. A Duo pool member built from the base Duo, read from the protected set:

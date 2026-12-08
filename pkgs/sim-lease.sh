@@ -30,6 +30,12 @@ CAPACITY_ANNOUNCED=0
 CAPACITY_WAITING=0
 CURRENT_CLEANUP=slim
 UNDO_STOCK=0
+# protect-migrate and protect-undo: print the plan only.
+DRY_RUN=0
+# init: build a missing pool member by cloning this UDID of the protected set.
+CLONE_FROM=
+# protect-migrate and protect-undo keep a tarball of each device they move here.
+BACKUP_DIR=${SIM_LEASE_BACKUP_DIR:-$HOME/Library/Developer/CoreSimulator/sim-lease-backups}
 
 # Known non-pool devices (PROTECTED_UDIDS, is_protected_udid) come from
 # sim-lease-protected.sh, which the packaging puts in front of this file.
@@ -37,19 +43,29 @@ UNDO_STOCK=0
 usage() {
   cat <<'EOF'
 Usage:
-  sim-lease init [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME] [--pool-size N] [--max-booted N]
+  sim-lease init [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME] [--pool-size N] [--max-booted N] [--clone-from UDID]
   sim-lease run [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME] -- COMMAND [ARG ...]
   sim-lease status [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME]
   sim-lease undo [--device iphone|duo] [--stock] POOL_UDID
+  sim-lease protect-migrate [--dry-run]
+  sim-lease protect-undo [--dry-run]
   sim-lease --help
 
 Commands:
   init     Create missing fixed pool sims, run simslim on each, then shut them down.
+           With --clone-from UDID, build each missing one as a clone of UDID, a
+           simulator of the protected device set, instead of creating it.
   run      Queue for a boot slot, lease a pool sim, and run COMMAND with SIM_UDID.
   status   Show pool devices, lease liveness, booted devices, and orphans.
   undo     Reset one unprotected pool UDID for reuse: reclaim a stale lease, apply
            and verify simslim, clean it, and shut it down. With --stock, restore
            it to stock instead (teardown): run refuses it until init.
+  protect-migrate
+           Move the protected sims out of the default device set into the
+           protected set (SIM_LEASE_PROTECTED_SET). Copies, verifies, backs up,
+           then removes; refuses while one is not shut down; safe to rerun.
+  protect-undo
+           Move them back into the default device set, the same way.
 
 --device selects the pool: iphone (default, ${SIM_LEASE_PREFIX:-pool-}iphone-1..N)
 or duo (iPhone Duo, ${SIM_LEASE_PREFIX:-pool-}duo-1..N, one sim by default).
@@ -118,6 +134,226 @@ all_devices_json() {
 
 booted_devices_json() {
   xcrun simctl list devices booted --json
+}
+
+# protected_set_json: the protected set's devices, as `simctl list devices
+# --json` gives them; none while the set does not exist (simctl would create
+# it). Pool lookups and orphan cleanup never look here: only the boot cap and
+# status do, because a protected sim a person booted still uses the host.
+protected_set_json() {
+  if [[ -d $PROTECTED_SET ]]; then
+    xcrun simctl --set "$PROTECTED_SET" list devices --json
+  else
+    printf '{"devices": {}}\n'
+  fi
+}
+
+# host_active_count DEFAULT_JSON: active sims of the default set (from its
+# listing) plus those of the protected set.
+host_active_count() {
+  local default protected json
+  default=$(active_count "$1")
+  json=$(protected_set_json) || return 1
+  protected=$(active_count "$json")
+  printf '%s\n' "$((default + protected))"
+}
+
+# set_device_field SET UDID FIELD: FIELD (name, state, runtime or deviceType)
+# of device UDID (any case) as `simctl --set SET list devices` shows it, or
+# nothing when that set does not list it.
+set_device_field() {
+  local set=$1 udid=$2 field=$3 json
+  json=$(xcrun simctl --set "$set" list devices --json) || die "cannot list the device set $set"
+  jq -r --arg u "$udid" --arg f "$field" '
+    [.devices | to_entries[] | .key as $runtime | .value[] |
+      select((.udid | ascii_upcase) == ($u | ascii_upcase)) |
+      {name, state, runtime: $runtime, deviceType: .deviceTypeIdentifier}[$f]][0] // empty' <<<"$json"
+}
+
+# set_device_dir SET UDID: the directory of device UDID (any case) in SET.
+set_device_dir() {
+  local set=$1 udid=$2 dir
+  for dir in "$set"/*/; do
+    dir=${dir%/}
+    if [[ ${dir##*/} == "${udid^^}" || ${dir##*/} == "${udid,,}" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ensure_device_set SET: SET exists as a device set. simctl creates a set's
+# index (device_set.plist) on first use; a minimal one is written if it did
+# not, and CoreSimulator fills it in from the device folders.
+ensure_device_set() {
+  local set=$1
+  mkdir -p "$set"
+  xcrun simctl --set "$set" list devices --json >/dev/null || die "cannot open the device set $set"
+  [[ -e $set/device_set.plist ]] && return 0
+  cat >"$set/device_set.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DefaultDevices</key>
+	<dict/>
+</dict>
+</plist>
+PLIST
+}
+
+# copy_device_verified FROM_DIR TO_SET UDID: copy a device folder into TO_SET
+# (under a temporary name, renamed when complete) and check that TO_SET lists
+# UDID with the same name, runtime, device type and state as FROM_SET did.
+# The source set's listing is passed in as EXPECTED (see device_signature). On
+# a mismatch the copy is removed, the original is left untouched, and it fails.
+copy_device_verified() {
+  local from_dir=$1 to_set=$2 udid=$3 expected=$4 actual name
+  name=${from_dir##*/}
+  [[ ! -e $to_set/$name ]] || die "$to_set/$name already exists; refusing to overwrite it"
+  rm -rf "${to_set:?}/.$name.partial"
+  if ! cp -pR "$from_dir" "$to_set/.$name.partial"; then
+    rm -rf "${to_set:?}/.$name.partial"
+    die "cannot copy $from_dir to $to_set (disk full?); removed the partial copy, the original is untouched"
+  fi
+  mv "$to_set/.$name.partial" "$to_set/$name"
+  actual=$(device_signature "$to_set" "$udid")
+  if [[ $actual != "$expected" ]]; then
+    rm -rf "${to_set:?}/$name"
+    log "error: the copy of $udid in $to_set lists as '${actual:-nothing}', not '$expected'; removed the copy, the original is untouched"
+    return 1
+  fi
+}
+
+# set_lists SET UDID: SET exists and lists UDID. A missing set is not opened:
+# simctl would create it.
+set_lists() {
+  [[ -d $1 ]] || return 1
+  [[ -n $(set_device_field "$1" "$2" name) ]]
+}
+
+# clone_from_protected UDID NAME: build NAME in the default device set as a
+# clone of UDID, a shut-down simulator of the protected set, and print the new
+# UDID. simctl clone works only within one device set, so the clone is made
+# inside the protected set; its folder, already under the clone's own new UDID,
+# is then copied into the default set, verified there, and removed from the
+# protected set. The base itself is only read.
+clone_from_protected() {
+  local source=$1 name=$2 state udid dir expected
+  set_lists "$PROTECTED_SET" "$source" ||
+    die "$source is not in the protected set ($PROTECTED_SET); move it there with 'sim-lease protect-migrate', or check the UDID"
+  state=$(set_device_field "$PROTECTED_SET" "$source" state)
+  [[ $state == Shutdown ]] || die "$source is $state in the protected set; it can be cloned only while shut down"
+  udid=$(xcrun simctl --set "$PROTECTED_SET" clone "$source" "$name") || die "cannot clone $source in the protected set"
+  udid=${udid//[[:space:]]/}
+  [[ $udid =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || die "simctl clone printed '$udid', not a UDID"
+  dir=$(set_device_dir "$PROTECTED_SET" "$udid") || die "the clone $udid has no folder in $PROTECTED_SET"
+  expected=$(device_signature "$PROTECTED_SET" "$udid")
+  if ! copy_device_verified "$dir" "$DEFAULT_SET" "$udid" "$expected"; then
+    rm -rf "$dir"
+    die "cannot move the clone of $source into the default set"
+  fi
+  rm -rf "$dir"
+  log "built $name ($udid) as a clone of $source from the protected set"
+  printf '%s\n' "$udid"
+}
+
+# cmd_protect migrate|undo: move the protected sims from the default device
+# set into the protected set (migrate), or back (undo). Each one is checked
+# first (none may be in use), then copied and verified in the target set,
+# backed up, and only then removed from the source set. A sim already in the
+# target set is left as it is, so a rerun finishes or confirms the move.
+cmd_protect() {
+  local direction=$1 from to from_name to_name udid dir state expected backup
+  local -a moves=()
+  if [[ $direction == migrate ]]; then
+    from=$DEFAULT_SET to=$PROTECTED_SET from_name='the default set' to_name='the protected set'
+  else
+    from=$PROTECTED_SET to=$DEFAULT_SET from_name='the protected set' to_name='the default set'
+  fi
+  [[ $(normalize_path "$from") != "$(normalize_path "$to")" ]] ||
+    die "the protected set and the default set are the same directory ($to)"
+  validate_settings
+  ensure_state
+  # No init or run lists the sets while they change.
+  exec 9<>"$QUEUE_LOCK"
+  flock -x 9
+
+  for udid in "${PROTECTED_UDIDS[@]}"; do
+    if set_lists "$from" "$udid"; then
+      if set_lists "$to" "$udid"; then
+        die "$udid is in both $from_name and $to_name (an interrupted move?); keep the complete copy, remove the other by hand (backups: $BACKUP_DIR), and rerun"
+      fi
+      state=$(set_device_field "$from" "$udid" state)
+      [[ $state == Shutdown ]] ||
+        die "$udid is $state in $from_name; shut it down first, then rerun (nothing was moved)"
+      set_device_dir "$from" "$udid" >/dev/null || die "$from_name lists $udid, but $from has no folder for it"
+      moves+=("$udid")
+    elif set_lists "$to" "$udid"; then
+      log "$udid is already in $to_name ($to)"
+    else
+      log "$udid is in neither set; nothing to move"
+    fi
+  done
+
+  if ((${#moves[@]} == 0)); then
+    log "nothing to move"
+    return 0
+  fi
+  if ((DRY_RUN)); then
+    for udid in "${moves[@]}"; do
+      dir=$(set_device_dir "$from" "$udid")
+      log "would move $udid ($(set_device_field "$from" "$udid" name), $(du -sh "$dir" | cut -f1)) from $from_name ($from) to $to_name ($to): copy, verify, back up to $BACKUP_DIR, then remove it from $from_name"
+    done
+    return 0
+  fi
+
+  ensure_device_set "$to"
+  for udid in "${moves[@]}"; do
+    dir=$(set_device_dir "$from" "$udid")
+    expected=$(device_signature "$from" "$udid")
+    log "copying $udid to $to_name"
+    copy_device_verified "$dir" "$to" "$udid" "$expected" ||
+      die "stopped before removing anything from $from_name; earlier copies in $to_name are complete and verified"
+  done
+  for udid in "${moves[@]}"; do
+    dir=$(set_device_dir "$from" "$udid")
+    # Someone may have booted it while it was being copied.
+    state=$(set_device_field "$from" "$udid" state)
+    if [[ $state != Shutdown ]]; then
+      rm -rf "${to:?}/${dir##*/}"
+      die "$udid is $state in $from_name now; removed its copy from $to_name. Shut it down and rerun"
+    fi
+    backup=$(backup_device "$dir")
+    log "backup of $udid: $backup"
+    rm -rf "$dir"
+    if set_lists "$from" "$udid"; then
+      log "warning: $from_name still lists $udid after its folder was removed"
+    fi
+    log "moved $udid to $to_name ($to)"
+  done
+}
+
+# device_signature SET UDID: name|runtime|deviceType|state as SET lists it.
+device_signature() {
+  local field out=() value
+  for field in name runtime deviceType state; do
+    value=$(set_device_field "$1" "$2" "$field")
+    [[ -n $value ]] || return 0
+    out+=("$value")
+  done
+  local IFS='|'
+  printf '%s\n' "${out[*]}"
+}
+
+# backup_device DIR: a tarball of device folder DIR in BACKUP_DIR; prints it.
+backup_device() {
+  local dir=$1 file
+  mkdir -p "$BACKUP_DIR"
+  file=$BACKUP_DIR/${dir##*/}-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz
+  tar -czf "$file" -C "${dir%/*}" "${dir##*/}" || die "cannot back up $dir"
+  printf '%s\n' "$file"
 }
 
 # Flatten simctl's runtime-keyed object and retain the runtime on each record.
@@ -396,7 +632,7 @@ wait_for_boot_slot() {
     fi
     clean_pool_orphans "$json"
     active_json=$(all_devices_json) || die "cannot count active simulators"
-    count=$(active_count "$active_json")
+    count=$(host_active_count "$active_json") || die "cannot count active simulators"
     if ((count < MAX_BOOTED)); then
       return 0
     fi
@@ -457,7 +693,12 @@ cmd_init() {
   for ((i = 1; i <= POOL_SIZE; i++)); do
     name=$(pool_name "$i")
     device=$(find_pool_device "$name")
-    if [[ -z $device ]]; then
+    if [[ -z $device && -n $CLONE_FROM ]]; then
+      udid=$(clone_from_protected "$CLONE_FROM" "$name")
+      device=$(find_pool_device "$name")
+      [[ -n $device ]] || die "the clone $udid does not list as $name in the default set"
+      validate_pool_device "$device" "$name"
+    elif [[ -z $device ]]; then
       udid=$(xcrun simctl create "$name" "$DEVICE_TYPE" "$RUNTIME") || die "cannot create $name"
       log "created $name ($udid)"
     else
@@ -469,7 +710,7 @@ cmd_init() {
       report_external_booted "$json"
       clean_pool_orphans "$json"
       active_json=$(all_devices_json) || die "cannot count active simulators"
-      count=$(active_count "$active_json")
+      count=$(host_active_count "$active_json") || die "cannot count active simulators"
       ((count < MAX_BOOTED)) && break
       log "boot limit reached ($count/$MAX_BOOTED); waiting to slim $name"
       sleep "$POLL_INTERVAL"
@@ -616,7 +857,7 @@ cmd_undo() {
 }
 
 cmd_status() {
-  local i name device udid pid state lease json active_json booted active
+  local i name device udid pid state lease json active_json booted active protected_json
   validate_settings
   resolve_config
   printf 'Pool: prefix=%s device=%s size=%s device-type=%s runtime=%s\n' "$PREFIX" "$DEVICE" "$POOL_SIZE" "$DEVICE_TYPE" "$RUNTIME"
@@ -646,11 +887,16 @@ cmd_status() {
   done
 
   active_json=$(all_devices_json) || die "cannot count active simulators"
-  active=$(active_count "$active_json")
-  printf 'Active (not Shutdown): %s (configured cap %s; all sims counted)\n' "$active" "$MAX_BOOTED"
+  active=$(host_active_count "$active_json") || die "cannot count active simulators"
+  printf 'Active (not Shutdown): %s (configured cap %s; all sims counted, protected set included)\n' "$active" "$MAX_BOOTED"
   json=$(booted_devices_json) || die "cannot list booted simulators"
-  booted=$(booted_count "$json")
+  protected_json=$(protected_set_json) || die "cannot list the protected set"
+  booted=$(($(booted_count "$json") + $(booted_count "$protected_json")))
   printf 'Booted: %s\n' "$booted"
+  while IFS= read -r device; do
+    [[ $(jq -r '.state' <<<"$device") == Booted ]] || continue
+    printf '  %s %s PROTECTED SET (never touched)\n' "$(jq -r '.name' <<<"$device")" "$(jq -r '.udid' <<<"$device")"
+  done < <(flatten_devices <<<"$protected_json")
   while IFS= read -r device; do
     name=$(jq -r '.name' <<<"$device")
     udid=$(jq -r '.udid' <<<"$device")
@@ -716,6 +962,18 @@ while (($#)); do
       UNDO_STOCK=1
       shift
       ;;
+    --dry-run)
+      [[ $COMMAND == protect-migrate || $COMMAND == protect-undo ]] ||
+        die "--dry-run is only valid for protect-migrate and protect-undo"
+      DRY_RUN=1
+      shift
+      ;;
+    --clone-from)
+      [[ $COMMAND == init ]] || die "--clone-from is only valid for init"
+      (($# >= 2)) || die "--clone-from needs the UDID of a simulator in the protected set"
+      CLONE_FROM=$2
+      shift 2
+      ;;
     --)
       shift
       break
@@ -748,7 +1006,15 @@ case $COMMAND in
     (($# == 1)) || die "undo takes exactly one pool UDID"
     cmd_undo "$1"
     ;;
+  protect-migrate)
+    (($# == 0)) || die "protect-migrate takes no positional arguments"
+    cmd_protect migrate
+    ;;
+  protect-undo)
+    (($# == 0)) || die "protect-undo takes no positional arguments"
+    cmd_protect undo
+    ;;
   *)
-    die "unknown command: $COMMAND (expected init, run, status, or undo)"
+    die "unknown command: $COMMAND (expected init, run, status, undo, protect-migrate, or protect-undo)"
     ;;
 esac

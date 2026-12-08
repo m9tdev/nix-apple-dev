@@ -6,7 +6,8 @@ booting another simulator for every job:
 
 - a host-wide queue allows at most **two active simulators** by default,
   counting every simulator visible to `simctl` whose state is not `Shutdown`
-  (`Booting` and other transitional states count too), not just pool members;
+  (`Booting` and other transitional states count too), not just pool members,
+  and those of the [protected device set](#the-protected-device-set);
 - the bundled, private `simslim` binary disables unneeded background daemons in
   each pool simulator;
 - a lease exports the simulator UDID to the test command and always cleans and
@@ -17,7 +18,10 @@ booting another simulator for every job:
   xcodebuild destinations on a leased simulator from outside its lease, except
   for argent's daemon working for that lease, and refuse every call naming a
   protected simulator
-  (see [Guard against use outside a lease](#guard-against-use-outside-a-lease)).
+  (see [Guard against use outside a lease](#guard-against-use-outside-a-lease));
+- the protected simulators can live in their own device set, out of sight of
+  every tool that uses the default set
+  (see [The protected device set](#the-protected-device-set)).
 
 The tool is a plain Bash CLI. It does not depend on a particular CI system or
 automation tool. Packages are available for `aarch64-darwin`; Xcode and an
@@ -311,8 +315,10 @@ skipping themselves. They do **not** see:
 
 - `/usr/bin/xcrun`, `/usr/bin/xcodebuild`, or `simctl` inside Xcode, called
   by absolute path. A shim found through `PATH` cannot see a call that does not
-  search `PATH`, so this cannot be closed here; the protected simulators and
-  leased sims are open to such a call;
+  search `PATH`, so leased sims are open to such a call. The protected
+  simulators are not, once they are in
+  [the protected device set](#the-protected-device-set): such a call sees only
+  the default set unless it names the protected one with `--set`;
 - an `xcodebuild` run that picks a simulator on its own (no `-destination`, or
   one without `id=` or `name=`, such as `platform=iOS Simulator,OS=latest`);
 - tools that talk to CoreSimulator directly rather than through `simctl`, such
@@ -335,14 +341,17 @@ is renamed to an exact pool member name. The built-in list contains:
 | `GBO Wallet VM-test` | `EDD04C40-B5A6-4135-A2BB-19444D4E00B4` |
 | `iPhone Duo` (base sim, not a pool member) | `E1C0D127-94F5-4FF6-B9D8-400507B67947` |
 
-A protected UDID is never booted, shut down, wiped, erased, slimmed, or deleted.
-Booted/orphan reports label it `protected` rather than `external/orphan`.
-`init`, `run`, orphan cleanup, and `undo` all enforce this boundary.
+`sim-lease` never boots, shuts down, wipes, erases, slims, or deletes a
+protected UDID. Booted/orphan reports label it `protected` rather than
+`external/orphan`. `init`, `run`, orphan cleanup, and `undo` all enforce this
+boundary. Only `protect-migrate` and `protect-undo` act on one: they move its
+folder between device sets, and only while it is shut down.
 
 The guard shims enforce it for other programs too: any simctl call or
 xcodebuild destination that names a protected UDID (any case), or the exact
 name of a built-in protected sim (`GBO Wallet VM-test`, `iPhone Duo`), fails with exit
-status 77, with or without a live lease. The pooled iPhone Duo
+status 77, with or without a live lease, unless it uses the protected device
+set (below) from outside any lease. The pooled iPhone Duo
 (`pool-duo-N`, `--device duo`) is a pool member and is not affected. Like
 every guard check, this covers only calls that find the shims on `PATH`.
 
@@ -363,6 +372,113 @@ rebuild. Find a device's full UDID with
 `xcrun simctl list devices --json`; do not use a name or short prefix as the
 protection key.
 
+### The protected device set
+
+The guard shims cannot see a call to `/usr/bin/xcrun` by its absolute path.
+The protected simulators are therefore moved out of the default device set
+into a set of their own:
+
+```text
+~/Library/Developer/CoreSimulator/ProtectedDevices
+```
+
+This directory sits next to the default set (`~/Library/Developer/CoreSimulator/Devices`).
+`simctl`, `xcodebuild`, Xcode's device list and Simulator.app all use the
+default set, so after the move none of them lists a protected simulator or
+accepts its UDID, whether called through the guard or by absolute path. A tool
+reaches the protected set only when it names it with
+`xcrun simctl --set PATH ...`. The guard refuses that to every command inside a
+lease (any process with `SIM_LEASE_TOKEN` set, so every `sim-lease run`
+command), for every subcommand, `list` included, however the path is written.
+`SIM_LEASE_PROTECTED_SET` overrides the path; set it to the same value for
+`sim-lease` and every shell that uses the guard.
+
+#### Move the protected simulators (once)
+
+Shut both protected simulators down, check the plan, then move them:
+
+```sh
+xcrun simctl --set ~/Library/Developer/CoreSimulator/Devices list devices | grep -E 'EDD04C40|E1C0D127'
+sim-lease protect-migrate --dry-run
+sim-lease protect-migrate
+```
+
+`protect-migrate` handles each protected UDID found in the default set:
+
+1. It refuses before changing anything if one of them is not `Shutdown`, or
+   if one is in both sets (an interrupted move: keep the complete copy and
+   remove the other by hand).
+2. It copies each device folder into the protected set, creating the set and
+   its `device_set.plist` if needed, and checks that
+   `xcrun simctl --set ~/Library/Developer/CoreSimulator/ProtectedDevices list devices`
+   lists it with the same name, runtime, device type and state. On a mismatch
+   it removes the copy and stops, leaving every original in place.
+3. Only then does it write a backup tarball of each original folder to
+   `SIM_LEASE_BACKUP_DIR` (default
+   `~/Library/Developer/CoreSimulator/sim-lease-backups`), print its path, and
+   remove the original from the default set.
+
+A rerun skips simulators already in the protected set, so it finishes an
+interrupted move or confirms a finished one. `--dry-run` prints what would be
+moved and each folder's size, and changes nothing. It holds the `sim-lease`
+queue lock, so no `init` or `run` lists the sets while they change.
+
+#### Use a protected simulator by hand
+
+Outside any lease, every simctl subcommand works on the protected set as
+usual. Pass the set before the subcommand:
+
+```sh
+SET=~/Library/Developer/CoreSimulator/ProtectedDevices
+xcrun simctl --set "$SET" list devices
+xcrun simctl --set "$SET" boot EDD04C40-B5A6-4135-A2BB-19444D4E00B4
+xcrun simctl --set "$SET" install EDD04C40-B5A6-4135-A2BB-19444D4E00B4 path/to/Wallet.app
+xcrun simctl --set "$SET" launch EDD04C40-B5A6-4135-A2BB-19444D4E00B4 BUNDLE_ID
+xcrun simctl --set "$SET" openurl EDD04C40-B5A6-4135-A2BB-19444D4E00B4 'URL'
+xcrun simctl --set "$SET" shutdown EDD04C40-B5A6-4135-A2BB-19444D4E00B4
+```
+
+Run these from a shell without `SIM_LEASE_TOKEN` (not from inside
+`sim-lease run`). Without `--set`, the same UDID fails: `simctl` reports an
+invalid device, and the guard refuses it with exit status 77. A protected
+simulator booted in its set counts against the `sim-lease` boot cap like any
+other, and `status` reports it as protected. Shut it down when done.
+
+#### Clone a pool member from a protected base
+
+`simctl clone` works only within one device set. To build a missing pool
+member as a clone of a protected simulator, for example the Duo member from
+the base `iPhone Duo`, pass that base to `init`:
+
+```sh
+sim-lease init --device duo --clone-from E1C0D127-94F5-4FF6-B9D8-400507B67947
+```
+
+For each missing member, `init` clones the base inside the protected set,
+which gives the clone its own new UDID. It copies the clone's folder into the
+default set, checks it lists there unchanged, and removes it from the
+protected set. Then it slims, cleans and shuts the member down as usual. The
+base must be shut down. It is only read, and stays in the protected set. The
+clone must match the pool's device type and runtime, so pass `--runtime` if
+the base uses an older runtime than the newest installed one. Members that
+already exist are reused, and `--clone-from` does not apply to them. To
+rebuild one from the base, delete its UDID first (see [Undo](#undo)).
+
+#### Move them back
+
+```sh
+sim-lease protect-undo --dry-run
+sim-lease protect-undo
+```
+
+`protect-undo` moves each protected simulator from the protected set back
+into the default set in the same order (check, copy, verify, back up, remove),
+under the same refusals. The guard keeps refusing their UDIDs in the default
+set, as before the move. The empty protected set directory stays; remove it by
+hand if wanted. A backup tarball holds one device folder: to restore it by
+hand, shut every simulator down, extract it into the set's directory with
+`tar -xzf FILE -C SET_DIRECTORY`, and check `xcrun simctl --set SET_DIRECTORY list devices`.
+
 External programs that do not use `sim-lease` can still boot a simulator after
 the capacity check. Run all simulator-launching jobs through the same queue to
 enforce the cap consistently.
@@ -370,14 +486,17 @@ enforce the cap consistently.
 ## Commands
 
 ```text
-sim-lease init [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME] [--pool-size N] [--max-booted N]
+sim-lease init [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME] [--pool-size N] [--max-booted N] [--clone-from UDID]
 sim-lease run [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME] -- COMMAND [ARG ...]
 sim-lease status [--device iphone|duo] [--device-type TYPE] [--runtime RUNTIME]
 sim-lease undo [--device iphone|duo] [--stock] POOL_UDID
+sim-lease protect-migrate [--dry-run]
+sim-lease protect-undo [--dry-run]
 sim-lease --help
 ```
 
-- `init`: create missing fixed pool members, apply and verify `simslim`, then
+- `init`: create missing fixed pool members (or, with `--clone-from`, clone
+  them from a simulator of the protected set), apply and verify `simslim`, then
   shut down each member. It uses the same boot cap and queue as `run`.
 - `run`: wait for capacity and a free lease, boot, run the command (with the
   guard shims first on `PATH`), clean, shut down, and release. Two commands can run concurrently with the default cap;
@@ -388,6 +507,8 @@ sim-lease --help
   down. With `--stock`, restore it to stock instead, verify zero disabled
   managed services, and shut it down (teardown). Either way it refuses live
   leases and uses the same queue and active-sim cap.
+- `protect-migrate`, `protect-undo`: move the protected simulators into the
+  [protected device set](#the-protected-device-set), or back.
 
 ## Environment and flags
 
@@ -406,6 +527,9 @@ the selected pool only.
 | `SIM_LEASE_STATE_DIR` | `/tmp/sim-lease` | Shared queue and per-prefix lease/lock state |
 | `SIM_LEASE_POLL_INTERVAL` | `2` | Seconds between capacity checks while queued |
 | `SIM_LEASE_PROTECTED_UDIDS` | Empty | Additional comma- or space-separated protected UDIDs; built-ins always remain |
+| `SIM_LEASE_PROTECTED_SET` | `~/Library/Developer/CoreSimulator/ProtectedDevices` | The protected simulators' device set |
+| `SIM_LEASE_DEFAULT_SET` | `~/Library/Developer/CoreSimulator/Devices` | The default device set, as `protect-migrate`, `protect-undo` and `--clone-from` address it; only for tests |
+| `SIM_LEASE_BACKUP_DIR` | `~/Library/Developer/CoreSimulator/sim-lease-backups` | Where `protect-migrate` and `protect-undo` write a tarball of each device folder they move |
 | `SIMSLIM_BOOT_TIMEOUT` | `10m` (upstream) | Optional timeout for `simslim on` during `init` |
 | `SIMSLIM_SPAWN_TIMEOUT` | `2m` (upstream) | Optional per-launchd-transition timeout during `init` |
 
@@ -511,7 +635,8 @@ store-path dependency is not installed as a profile command and has no separate 
 
 The tests run against fake `xcrun`, `simslim` and `plutil` commands, so they
 need no simulator and also run on Linux. From a checkout, with bash, coreutils,
-util-linux (`flock`), jq and python3 (and shellcheck, if installed):
+util-linux (`flock`), jq, python3, GNU findutils, tar and gzip (and
+shellcheck, if installed):
 
 ```sh
 bash tests/sim-lease-local.sh
