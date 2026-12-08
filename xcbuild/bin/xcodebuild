@@ -1,10 +1,177 @@
 #!/usr/bin/env python3
-"""Linux stand-in: only `xcodebuild -version` (podspecs and React Native scripts ask for it)."""
-import os, sys
+"""Linux stand-in for xcodebuild:
+  xcodebuild -version
+      (podspecs and React Native scripts ask for it)
+  xcodebuild build -scheme PRODUCT -sdk iphoneos|iphonesimulator [-configuration C]
+             [-derivedDataPath D] [SYMROOT=..] [OBJROOT=..] [SETTING=VALUE ...]
+      in a Swift package's directory: builds the package's dynamic library product
+      PRODUCT with SwiftPM for arm64 and lays it out as xcodebuild does
+      (expo-modules-jsi's build-xcframework.sh runs this from a pod's script phase):
+        <products>/PackageFrameworks/PRODUCT.framework   the library, as a framework
+        <products>/PRODUCT.swiftmodule/<triple>.*        module, interfaces, doc
+        <OBJROOT>/GeneratedModuleMaps-<sdk>/PRODUCT-Swift.h
+      where <products> is SYMROOT/<configuration>-<sdk>. Settings Xcode would apply:
+      BUILD_LIBRARY_FOR_DISTRIBUTION=YES (library evolution, module interfaces) and the
+      -Xlinker flags of OTHER_LDFLAGS; others are ignored.
+Anything else stops with an error."""
+import json, os, plistlib, re, shlex, shutil, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from xcode_version import XCODE_VERSION, XCODE_BUILD
+
 if sys.argv[1:2] == ["-version"]:
     print("Xcode " + XCODE_VERSION)
     print("Build version " + XCODE_BUILD)
     sys.exit(0)
-sys.exit("xcodebuild is not available on Linux; use apple-dev-xcbuild")
+
+def fail(msg):
+    sys.exit("xcodebuild (Linux stand-in): " + msg)
+
+TRIPLES = {"iphoneos": "arm64-apple-ios", "iphonesimulator": "arm64-apple-ios-simulator"}
+PLATFORM_NAMES = {"iphoneos": "iPhoneOS", "iphonesimulator": "iPhoneSimulator"}
+VALUE_OPTS = {"-scheme", "-sdk", "-configuration", "-destination", "-derivedDataPath", "-jobs",
+              "-project", "-workspace", "-target", "-arch"}
+args = sys.argv[1:]
+opts, settings, actions = {}, {}, []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in VALUE_OPTS:
+        if i + 1 >= len(args):
+            fail("%s needs a value" % a)
+        opts[a] = args[i + 1]
+        i += 2
+        continue
+    if a.startswith("-"):
+        i += 1  # flags without a value: -quiet, -parallelizeTargets, -skipMacroValidation, ...
+        continue
+    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)$", a, re.S)
+    if m:
+        settings[m.group(1)] = m.group(2)
+    else:
+        actions.append(a)
+    i += 1
+
+if actions != ["build"] or "-scheme" not in opts or "-project" in opts or "-workspace" in opts:
+    fail("only `-version` and `build -scheme PRODUCT` in a Swift package's directory are supported"
+         " (use apple-dev-xcbuild for Xcode workspaces): " + " ".join(sys.argv[1:]))
+if not os.path.exists("Package.swift"):
+    fail("no Package.swift in %s" % os.getcwd())
+sdk = re.sub(r"[0-9.]+$", "", opts.get("-sdk", "iphoneos"))
+if sdk not in TRIPLES:
+    fail("unsupported -sdk %s (iphoneos or iphonesimulator)" % opts.get("-sdk"))
+if opts.get("-arch", "arm64") != "arm64":
+    fail("only arm64 is supported")
+product = opts["-scheme"]
+config = opts.get("-configuration", "Release")
+triple = TRIPLES[sdk]
+derived = os.path.abspath(opts.get("-derivedDataPath") or ".build/xcodebuild")
+symroot = os.path.abspath(settings.get("SYMROOT") or os.path.join(derived, "Build/Products"))
+objroot = os.path.abspath(settings.get("OBJROOT") or os.path.join(derived, "Build/Intermediates.noindex"))
+products = os.path.join(symroot, "%s-%s" % (config, sdk))
+scratch = os.path.join(objroot, "SwiftPM-%s-%s" % (config, sdk))
+jobs = os.environ.get("XCBUILD_JOBS") or str(os.cpu_count() or 4)
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, **kw)
+    if r.returncode != 0:
+        fail("command failed (%d): %s" % (r.returncode, " ".join(shlex.quote(c) for c in cmd)))
+    return r
+
+# the manifest as data: the product's targets, the C++ standard, the minimum iOS version
+manifest = json.loads(run(["swift", "package", "dump-package"], stdout=subprocess.PIPE, text=True).stdout)
+prod = next((p for p in manifest.get("products", []) if p.get("name") == product), None)
+if not prod or "library" not in prod.get("type", {}) or prod["type"]["library"] != ["dynamic"]:
+    fail("%s is not a dynamic library product of this package" % product)
+targets = {t["name"]: t for t in manifest.get("targets", [])}
+def has_swift(name):
+    for _, _, files in os.walk(targets[name].get("path") or os.path.join("Sources", name)):
+        if any(f.endswith(".swift") for f in files):
+            return True
+    return False
+swift_targets = [n for n in prod.get("targets", []) if has_swift(n)]
+if len(swift_targets) != 1 or swift_targets[0] != product:
+    fail("the product must have one Swift target named like it (%s); found %s" % (product, swift_targets))
+ios_min = next((p.get("version") for p in manifest.get("platforms", []) if p.get("platformName") == "ios"), "12.0")
+
+# Xcode's toolchain usr/include (<swift/bridging>) is on every compile's search path; swift.org's
+# toolchain has it next to its bin directory
+swiftc = shutil.which("swiftc") or fail("swiftc is not on PATH; run this inside apple-dev")
+inc = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(swiftc)), "../include"))
+header_dir = os.path.join(scratch, "header")
+os.makedirs(header_dir, exist_ok=True)
+header = os.path.join(header_dir, product + "-Swift.h")
+cmd = ["swift", "build", "--build-system", "native", "--swift-sdk", triple,
+       "-c", "debug" if config == "Debug" else "release", "-j", jobs,
+       "--product", product, "--scratch-path", scratch,
+       "-Xcc", "-isystem", "-Xcc", inc, "-Xcxx", "-isystem", "-Xcxx", inc,
+       "-Xswiftc", "-Xcc", "-Xswiftc", "-isystem", "-Xswiftc", "-Xcc", "-Xswiftc", inc,
+       "-Xswiftc", "-emit-objc-header", "-Xswiftc", "-emit-objc-header-path", "-Xswiftc", header,
+       "-Xlinker", "-install_name", "-Xlinker", "@rpath/%s.framework/%s" % (product, product)]
+# the SDK bundle of DEVELOPER_DIR (.../darwin.artifactbundle/Developer), else the registered one
+dev = os.environ.get("DEVELOPER_DIR", "")
+if os.path.basename(os.path.dirname(dev.rstrip("/"))).endswith(".artifactbundle"):
+    cmd += ["--swift-sdks-path", os.path.dirname(os.path.dirname(dev.rstrip("/")))]
+cxx = manifest.get("cxxLanguageStandard")
+if cxx:
+    # The Swift importer with swift.org's toolchain loses <math.h> macros (NAN, INFINITY) in
+    # libc++'s std module under strict ISO modes; the GNU dialect of the same standard works.
+    cmd += ["-Xswiftc", "-Xcc", "-Xswiftc", "-std=" + re.sub(r"^c\+\+", "gnu++", cxx)]
+if settings.get("BUILD_LIBRARY_FOR_DISTRIBUTION", "").upper() == "YES":
+    cmd += ["-Xswiftc", "-enable-library-evolution", "-Xswiftc", "-emit-module-interface",
+            # Xcode's Swift accepts C++ types in the public extensions of a resilient module
+            # (expo-modules-jsi's CppError: Error); swift.org's asks for this feature
+            "-Xswiftc", "-enable-experimental-feature", "-Xswiftc", "AssumeResilientCxxTypes"]
+ld = shlex.split(settings.get("OTHER_LDFLAGS", "").replace("$(inherited)", "").replace("${inherited}", ""))
+j = 0
+while j < len(ld):
+    if ld[j] == "-Xlinker" and j + 1 < len(ld):
+        cmd += ["-Xlinker", ld[j + 1]]; j += 2
+    elif ld[j].startswith("-Wl,"):
+        for x in ld[j][4:].split(","):
+            cmd += ["-Xlinker", x]
+        j += 1
+    else:
+        fail("OTHER_LDFLAGS: only -Xlinker and -Wl, flags are supported, not %s" % ld[j])
+print("xcodebuild (Linux stand-in): swift build of %s for %s" % (product, triple), flush=True)
+run(cmd)
+
+out = os.path.join(scratch, triple, "debug" if config == "Debug" else "release")
+dylib = os.path.join(out, "lib%s.dylib" % product)
+if not os.path.exists(dylib):
+    fail("swift build did not produce %s" % dylib)
+
+# the framework
+fw = os.path.join(products, "PackageFrameworks", product + ".framework")
+shutil.rmtree(fw, ignore_errors=True)
+os.makedirs(fw)
+shutil.copy2(dylib, os.path.join(fw, product))
+with open(os.path.join(fw, "Info.plist"), "wb") as f:
+    plistlib.dump({"CFBundleDevelopmentRegion": "en", "CFBundleExecutable": product,
+                   "CFBundleIdentifier": product, "CFBundleInfoDictionaryVersion": "6.0",
+                   "CFBundleName": product, "CFBundlePackageType": "FMWK",
+                   "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1",
+                   "CFBundleSupportedPlatforms": [PLATFORM_NAMES[sdk]], "MinimumOSVersion": ios_min},
+                  f, fmt=plistlib.FMT_BINARY)
+dsym = dylib + ".dSYM"
+if os.path.isdir(dsym):
+    dst = os.path.join(products, product + ".framework.dSYM")
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(dsym, dst, symlinks=True)
+
+# the Swift module, named per target triple as in Xcode's products
+mods = os.path.join(out, "Modules")
+smod = os.path.join(products, product + ".swiftmodule")
+shutil.rmtree(smod, ignore_errors=True)
+os.makedirs(os.path.join(smod, "Project"))
+for suffix in (".swiftmodule", ".swiftdoc", ".abi.json", ".swiftinterface", ".private.swiftinterface",
+               ".package.swiftinterface", ".swiftsourceinfo"):
+    src = os.path.join(mods, product + suffix)
+    if os.path.exists(src):
+        sub = "Project" if suffix == ".swiftsourceinfo" else ""
+        shutil.copy2(src, os.path.join(smod, sub, triple + suffix))
+
+# the generated Objective-C header
+maps = os.path.join(objroot, "GeneratedModuleMaps-" + sdk)
+os.makedirs(maps, exist_ok=True)
+shutil.copy2(header, os.path.join(maps, product + "-Swift.h"))
+print("xcodebuild (Linux stand-in): built %s" % fw, flush=True)

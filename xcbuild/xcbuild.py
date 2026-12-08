@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """apple-dev-xcbuild: build an Xcode workspace made by CocoaPods (React Native,
-Expo, One) for an iOS device on Linux, the way xcodebuild would.
+Expo, One) for an iOS device or the arm64 iOS simulator on Linux, the way
+xcodebuild would.
 
 It reads the projects with the xcodeproj gem (dump-project.rb), resolves build
 settings like Xcode (defaults < project < target xcconfig < target), and builds
@@ -11,9 +12,12 @@ each target in dependency order:
   - static libraries: llvm-ar;
   - resource bundles: copied resources + Info.plist;
   - shell script phases: /bin/sh with every build setting exported;
-  - the application: linked with clang + ld64.lld, Info.plist, asset catalog.
+  - the application and its extensions: linked with clang + ld64.lld, Info.plist,
+    asset catalog; Copy Files phases embed the extensions;
+  - for the simulator: the entitlements in the binaries, the app signed ad hoc.
 
-usage: xcbuild.py --workspace-dir ios [--configuration Release] [--target T] [--clean|--incremental]
+usage: xcbuild.py --workspace-dir ios [--configuration Release] [--platform iphonesimulator]
+                  [--target T] [--clean|--incremental]
 
 Debug builds are incremental: a step is redone only when its inputs changed. Other
 configurations (Release) rebuild every step unless --incremental is given.
@@ -29,12 +33,22 @@ RUBY = os.environ.get("XCBUILD_RUBY", "ruby")
 JOBS = int(os.environ.get("XCBUILD_JOBS", os.cpu_count() or 4))
 VERBOSE = bool(os.environ.get("XCBUILD_VERBOSE"))
 # Product types this tool builds ("" is an aggregate target: script phases only), and the
-# build phases it runs. Frameworks (use_frameworks!), app extensions and Copy Files
-# phases are not supported: the build stops instead of leaving them out.
+# build phases it runs. Framework targets (use_frameworks!) are not supported: the build
+# stops instead of leaving them out.
 PRODUCT_TYPES = ("", "com.apple.product-type.library.static", "com.apple.product-type.bundle",
-                 "com.apple.product-type.application")
+                 "com.apple.product-type.application", "com.apple.product-type.app-extension")
+# product types linked into an executable in a bundle: an app, an app extension (.appex)
+EXECUTABLE_TYPES = ("com.apple.product-type.application", "com.apple.product-type.app-extension")
+WRAPPER_TYPES = EXECUTABLE_TYPES + ("com.apple.product-type.bundle",)
+# The platforms this tool builds for (xcodebuild -sdk), with their directory names in the SDK bundle.
+PLATFORMS = {"iphoneos": "iPhoneOS", "iphonesimulator": "iPhoneSimulator"}
 PHASES = ("PBXShellScriptBuildPhase", "PBXSourcesBuildPhase", "PBXHeadersBuildPhase",
-          "PBXResourcesBuildPhase", "PBXFrameworksBuildPhase")
+          "PBXResourcesBuildPhase", "PBXFrameworksBuildPhase", "PBXCopyFilesBuildPhase")
+# a Copy Files phase's destination (dstSubfolderSpec) -> the build setting of that folder
+# in the product (0: an absolute path, 16: the products directory)
+COPY_DESTINATIONS = {1: "CONTENTS_FOLDER_PATH", 6: "EXECUTABLE_FOLDER_PATH", 7: "UNLOCALIZED_RESOURCES_FOLDER_PATH",
+                     10: "FRAMEWORKS_FOLDER_PATH", 11: "SHARED_FRAMEWORKS_FOLDER_PATH",
+                     12: "SHARED_SUPPORT_FOLDER_PATH", 13: "PLUGINS_FOLDER_PATH"}
 
 def log(*a):
     print("[xcbuild]", *a, flush=True)
@@ -93,30 +107,23 @@ def as_str(v):
     return "" if v is None else str(v)
 
 class Settings:
-    """Layered build settings; $(inherited) refers to the layer below."""
+    """Layered build settings; $(inherited) refers to the value before the line: the matching
+    lines above it in its layer, or the layer below."""
 
     def __init__(self, ctx):
         self.ctx = ctx          # condition context: sdk, arch, config
         self.vals = {}          # key -> raw (inherited already substituted)
 
     def layer(self, items):
-        """items: iterable of (key, cond, value) in file order."""
-        base = dict(self.vals)
-        new = {}
-        conds = []
+        """items: iterable of (key, cond, value) in file order. One pass in that order, as
+        Xcode's build system reads a table of assignments: a line whose condition doesn't
+        match is skipped, the last matching line wins, and its $(inherited) is the value of
+        the matching lines above it (or of the layer below)."""
         for k, cond, v in items:
-            if cond:
-                conds.append((k, cond, v))
-            else:
-                new[k] = v
-        for k, cond, v in conds:  # conditional values win over plain ones
-            if cond_ok(cond, self.ctx):
-                new[k] = v
-        for k, v in new.items():
-            v = as_str(v)
-            inh = base.get(k, "")
-            v = re.sub(r'\$\(inherited\)|\$\{inherited\}', lambda _: inh, v)
-            self.vals[k] = v
+            if cond and not cond_ok(cond, self.ctx):
+                continue
+            inh = self.vals.get(k, "")
+            self.vals[k] = re.sub(r'\$\(inherited\)|\$\{inherited\}', lambda _: inh, as_str(v))
 
     def layer_dict(self, d):
         items = []
@@ -456,6 +463,19 @@ class Steps:
             with open(self.journal, "a", encoding="utf-8", errors="surrogateescape") as f:
                 f.write("".join(k + "\n" for k in keys))
 
+    def rewritten(self, under):
+        """Outputs under a directory that this build changed after their steps (the app's
+        signature rewrites its executable): what the record expects of them now, so the
+        steps stay up to date. Only steps of this build, which are up to date or just ran."""
+        under = os.path.join(under, "")
+        with self.lock:
+            for k, rec in self.db.items():
+                if k not in self.seen:
+                    continue
+                for o in rec.get("out") or {}:
+                    if o.startswith(under):
+                        rec["out"][o] = output_sig(o)
+
     def outputs(self, key):
         with self.lock:
             return list((self.db.get(key) or {}).get("out") or {})
@@ -503,8 +523,11 @@ class Build:
         self.config = a.configuration
         self.clean = a.clean
         self.ours = set()  # see Steps.ours
-        self.sdkroot = a.sdk
         self.devdir = a.developer_dir
+        # iphoneos (a device) or iphonesimulator, as xcodebuild -sdk; PLATFORMS has their names
+        self.platform = a.platform
+        self.platform_dir = os.path.join(self.devdir, "Platforms/%s.platform" % PLATFORMS[a.platform])
+        self.sdkroot = a.sdk or os.path.join(self.platform_dir, "Developer/SDKs/%s.sdk" % PLATFORMS[a.platform])
         self.toolchain = os.path.join(self.devdir, "Toolchains/XcodeDefault.xctoolchain")
         self.derived = os.path.abspath(a.derived_data)
         self.build_dir = os.path.join(self.derived, "Build/Products")
@@ -528,6 +551,13 @@ class Build:
             ["clang", "-print-resource-dir"], stdout=subprocess.PIPE, text=True).stdout.strip()
         self.skip = tuple(sorted({os.path.join(q, "") for p in (self.devdir, self.sdkroot, resource_dir, self.toolchain_include)
                                   if p for q in (os.path.abspath(p), os.path.realpath(p))}))
+        hdr = os.path.join(self.toolchain, "usr/lib/swift/swiftToCxx/_SwiftCxxInteroperability.h")
+        if self.config == "Debug" and os.path.exists(hdr):
+            with open(hdr, errors="replace") as f:
+                if "SWIFT_CXX_INTEROP_USED_THUNKS" not in f.read():
+                    log("warning: %s predates this flake's Debug fix of Swift's C++ interop header; Swift"
+                        " modules with C++ interop (Nitro) fail with 'recursive template instantiation'."
+                        " Build the SDK again (apple-dev-setup)." % self.devdir)
         self.projects = []
         self.targets = {}
         for proj in sorted(glob.glob(os.path.join(self.ws, "*.xcodeproj"))) + sorted(glob.glob(os.path.join(self.ws, "Pods/*.xcodeproj"))):
@@ -583,15 +613,18 @@ class Build:
         sdk_version = os.path.basename(os.path.realpath(self.sdkroot))
         m = re.search(r'(\d+\.\d+)', sdk_version)
         sdkv = m.group(1) if m else "27.0"
-        s = Settings({"sdk": "iphoneos" + sdkv, "arch": "arm64", "config": self.config, "variant": "normal"})
-        tt = os.path.join(self.obj_root, p["name"] + ".build", self.config + "-iphoneos", t["name"] + ".build")
+        plat = self.platform
+        s = Settings({"sdk": plat + sdkv, "arch": "arm64", "config": self.config, "variant": "normal"})
+        tt = os.path.join(self.obj_root, p["name"] + ".build", self.config + "-" + plat, t["name"] + ".build")
         defaults = {
             "ACTION": "build", "ARCHS": "arm64", "CURRENT_ARCH": "arm64", "NATIVE_ARCH": "arm64",
             "arch": "arm64", "CURRENT_VARIANT": "normal", "variant": "normal",
-            "PLATFORM_NAME": "iphoneos", "EFFECTIVE_PLATFORM_NAME": "-iphoneos",
-            "SDK_NAME": "iphoneos" + sdkv, "SDK_VERSION": sdkv, "SDKROOT": self.sdkroot, "SDK_DIR": self.sdkroot,
-            "PLATFORM_DIR": os.path.join(self.devdir, "Platforms/iPhoneOS.platform"),
-            "PLATFORM_DEVELOPER_BIN_DIR": os.path.join(self.devdir, "Platforms/iPhoneOS.platform/Developer/usr/bin"),
+            "PLATFORM_NAME": plat, "EFFECTIVE_PLATFORM_NAME": "-" + plat,
+            "PLATFORM_DISPLAY_NAME": "iOS Simulator" if plat == "iphonesimulator" else "iOS",
+            "SDK_NAME": plat + sdkv, "SDK_VERSION": sdkv, "SDKROOT": self.sdkroot, "SDK_DIR": self.sdkroot,
+            "PLATFORM_DIR": self.platform_dir,
+            "PLATFORM_DEVELOPER_BIN_DIR": os.path.join(self.platform_dir, "Developer/usr/bin"),
+            "LLVM_TARGET_TRIPLE_SUFFIX": "-simulator" if plat == "iphonesimulator" else "",
             "DEVELOPER_DIR": self.devdir, "DEVELOPER_BIN_DIR": os.path.join(self.devdir, "usr/bin"),
             "TOOLCHAIN_DIR": self.toolchain, "DT_TOOLCHAIN_DIR": self.toolchain,
             "CONFIGURATION": self.config, "BUILD_DIR": self.build_dir, "SYMROOT": self.build_dir,
@@ -599,7 +632,7 @@ class Build:
             "CONFIGURATION_BUILD_DIR": "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)",
             "BUILT_PRODUCTS_DIR": "$(CONFIGURATION_BUILD_DIR)", "TARGET_BUILD_DIR": "$(CONFIGURATION_BUILD_DIR)",
             "PROJECT_TEMP_DIR": os.path.join(self.obj_root, p["name"] + ".build"),
-            "CONFIGURATION_TEMP_DIR": os.path.join(self.obj_root, p["name"] + ".build", self.config + "-iphoneos"),
+            "CONFIGURATION_TEMP_DIR": os.path.join(self.obj_root, p["name"] + ".build", self.config + "-" + plat),
             "TARGET_TEMP_DIR": tt, "TEMP_DIR": tt, "TEMP_FILES_DIR": tt,
             "DERIVED_FILE_DIR": tt + "/DerivedSources", "DERIVED_FILES_DIR": tt + "/DerivedSources",
             "DERIVED_SOURCES_DIR": tt + "/DerivedSources",
@@ -620,13 +653,18 @@ class Build:
             "IPHONEOS_DEPLOYMENT_TARGET": "15.1", "TARGETED_DEVICE_FAMILY": "1,2", "VALID_ARCHS": "arm64",
             "SWIFT_VERSION": "5.0", "SWIFT_PLATFORM_TARGET_PREFIX": "ios", "LLVM_TARGET_TRIPLE_VENDOR": "apple",
             "LLVM_TARGET_TRIPLE_OS_VERSION": "ios$(IPHONEOS_DEPLOYMENT_TARGET)",
-            "CORRESPONDING_SIMULATOR_PLATFORM_NAME": "iphonesimulator", "DWARF_DSYM_FOLDER_PATH": "$(CONFIGURATION_BUILD_DIR)",
+            "CORRESPONDING_SIMULATOR_PLATFORM_NAME": "iphonesimulator", "CORRESPONDING_DEVICE_PLATFORM_NAME": "iphoneos",
+            "DWARF_DSYM_FOLDER_PATH": "$(CONFIGURATION_BUILD_DIR)",
             "USER": os.environ.get("USER", "user"), "HOME": os.environ.get("HOME", "/"),
             "INSTALL_PATH": "", "SKIP_INSTALL": "NO", "PODS_PODFILE_DIR_PATH": "", "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
             "INFOPLIST_OUTPUT_FORMAT": "binary", "PLIST_FILE_OUTPUT_FORMAT": "binary", "STRINGS_FILE_OUTPUT_ENCODING": "binary",
             "OTHER_CPLUSPLUSFLAGS": "$(OTHER_CFLAGS)",  # Xcode's default: C++ inherits the C flags
             "ENABLE_PREVIEWS": "NO", "SWIFT_EMIT_LOC_STRINGS": "NO", "GCC_PRECOMPILE_PREFIX_HEADER": "NO",
+            # iOS bundles are flat (macOS's are "deep": Contents/Resources), from the platform
+            "BUNDLE_FORMAT": "shallow", "SHALLOW_BUNDLE": "YES",
         }
+        if t["type"].endswith("app-extension"):
+            defaults["APPLICATION_EXTENSION_API_ONLY"] = "YES"  # the product type's default in Xcode
         s.layer_dict(defaults)
         s.layer_dict(p["project"]["settings"])
         if t["config"].get("xcconfig"):
@@ -641,15 +679,21 @@ class Build:
             fp = "lib%s.a" % pn
             s.set("EXECUTABLE_NAME", fp); s.set("FULL_PRODUCT_NAME", fp); s.set("EXECUTABLE_PATH", fp)
             s.set("EXECUTABLE_PREFIX", "lib"); s.set("EXECUTABLE_SUFFIX", ".a")
-        elif typ.endswith("bundle") or typ.endswith("application"):
-            ext = s.get("WRAPPER_EXTENSION") or ("app" if typ.endswith("application") else "bundle")
+        elif typ in WRAPPER_TYPES:
+            ext = s.get("WRAPPER_EXTENSION") or {"com.apple.product-type.application": "app",
+                                                 "com.apple.product-type.app-extension": "appex"}.get(typ, "bundle")
             wrap = "%s.%s" % (pn, ext)
             s.set("WRAPPER_EXTENSION", ext); s.set("WRAPPER_NAME", wrap); s.set("FULL_PRODUCT_NAME", wrap)
             s.set("CONTENTS_FOLDER_PATH", wrap); s.set("UNLOCALIZED_RESOURCES_FOLDER_PATH", wrap)
             s.set("EXECUTABLE_FOLDER_PATH", wrap); s.set("EXECUTABLE_NAME", pn)
             s.set("EXECUTABLE_PATH", wrap + "/" + pn); s.set("INFOPLIST_PATH", wrap + "/Info.plist")
             s.set("FRAMEWORKS_FOLDER_PATH", wrap + "/Frameworks"); s.set("PLUGINS_FOLDER_PATH", wrap + "/PlugIns")
+            s.set("SHARED_FRAMEWORKS_FOLDER_PATH", wrap + "/SharedFrameworks")
+            s.set("SHARED_SUPPORT_FOLDER_PATH", wrap + "/SharedSupport")
             s.set("PRODUCT_TYPE", typ)
+            if not s.get("PRODUCT_BUNDLE_PACKAGE_TYPE"):
+                s.set("PRODUCT_BUNDLE_PACKAGE_TYPE", {"com.apple.product-type.application": "APPL",
+                                                      "com.apple.product-type.app-extension": "XPC!"}.get(typ, "BNDL"))
         t["_s"] = s
         return s
 
@@ -731,7 +775,7 @@ class Build:
                 return
         with open(os.path.join(pods, "Manifest.lock")) as f:
             m = re.search(r"hermes-engine \(([^)]+)\)", f.read())
-        npm = os.path.join(self.ws, "..", "node_modules/hermes-compiler")
+        npm = find_hermes_compiler(self.ws, s.get("REACT_NATIVE_PATH"))
         lin = os.path.abspath(os.path.join(npm, "hermesc/linux64-bin/hermesc"))
         ver = None
         if os.path.exists(lin):
@@ -867,10 +911,91 @@ class Build:
         flags += ["-I" + dsd + "/arm64", "-I" + dsd + "/", "-I" + dsd]
         flags += ["-F" + bpd]
         flags += ["-isystem", self.toolchain_include]
+        aliases = self.case_aliases()
+        if aliases:
+            flags += ["-idirafter", aliases]
+        fdirs = [bpd]
         for p in s.words("FRAMEWORK_SEARCH_PATHS"):
             for q in expand_recursive(p):
                 flags.append("-F" + q)
+                fdirs.append(q)
+        fw = self.framework_case_aliases(fdirs)
+        if fw:
+            flags.append("-F" + fw)  # searched last
         return flags
+
+    def framework_case_aliases(self, dirs):
+        """<openssl/crypto.h> finds OpenSSL.framework on macOS (its file system ignores case).
+        A framework directory searched last, with a lowercase link to each framework in the
+        search paths whose name has capitals and that no search path has in lowercase."""
+        # the same search paths with the same contents (a directory's mtime changes when an
+        # entry is added or removed): the same aliases as for an earlier target
+        key = []
+        for d in dirs:
+            try:
+                key.append((d, os.stat(d).st_mtime_ns))
+            except OSError:
+                key.append((d, None))
+        key = tuple(key)
+        memo = self.__dict__.setdefault("_framework_aliases", {})
+        if key not in memo:
+            memo[key] = self._framework_case_aliases(dirs)
+        return memo[key]
+
+    def _framework_case_aliases(self, dirs):
+        found, lower = {}, set()
+        for d in dirs:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for n in names:
+                if n.endswith(".framework"):
+                    lower.add(n) if n == n.lower() else found.setdefault(n.lower(), os.path.join(d, n))
+        links = {k: v for k, v in found.items() if k not in lower}
+        if not links:
+            return ""
+        out = os.path.join(self.derived, "FrameworkCaseAliases", hashlib.sha256(
+            "\n".join("%s %s" % kv for kv in sorted(links.items())).encode()).hexdigest()[:12])
+        if not os.path.isdir(out):
+            tmp = out + ".tmp%d" % os.getpid()
+            os.makedirs(tmp)
+            for k, v in links.items():
+                os.symlink(v, os.path.join(tmp, k))
+            try:
+                os.rename(tmp, out)
+            except OSError:  # another build wrote it first
+                shutil.rmtree(tmp, ignore_errors=True)
+        return out
+
+    def case_aliases(self):
+        """macOS finds <endian.h> as the SDK's Endian.h: its file system ignores case, Linux's
+        doesn't. A directory searched last (-idirafter) with a lowercase link to each of the
+        SDK's top-level headers that has capitals (Endian.h, TargetConditionals.h, ...) and no
+        lowercase file of its own; written once per build directory and SDK."""
+        if getattr(self, "_case_aliases", None) is not None:
+            return self._case_aliases
+        inc = os.path.join(self.sdkroot, "usr/include")
+        out = os.path.join(self.derived, "SDKCaseAliases", hashlib.sha256(
+            os.fsencode(os.path.realpath(inc))).hexdigest()[:12])
+        names = {}
+        if os.path.isdir(inc):
+            have = set(os.listdir(inc))
+            names = {n.lower(): n for n in sorted(have) if n.endswith(".h") and n != n.lower() and n.lower() not in have}
+        if not names:
+            self._case_aliases = ""
+            return ""
+        if not os.path.isdir(out):
+            tmp = out + ".tmp%d" % os.getpid()
+            os.makedirs(tmp)
+            for low, n in names.items():
+                os.symlink(os.path.join(inc, n), os.path.join(tmp, low))
+            try:
+                os.rename(tmp, out)
+            except OSError:  # another build wrote it first
+                shutil.rmtree(tmp, ignore_errors=True)
+        self._case_aliases = out
+        return out
 
     def defines(self, s):
         d = s.words("GCC_PREPROCESSOR_DEFINITIONS")
@@ -879,7 +1004,7 @@ class Build:
         return d
 
     def triple(self, s):
-        return "arm64-apple-ios" + s.get("IPHONEOS_DEPLOYMENT_TARGET")
+        return "arm64-apple-ios" + s.get("IPHONEOS_DEPLOYMENT_TARGET") + ("-simulator" if self.platform == "iphonesimulator" else "")
 
     def clang_flags(self, t, s, lang, extra=()):
         f = ["-x", lang, "-target", self.triple(s), "-isysroot", self.sdkroot,
@@ -909,6 +1034,8 @@ class Build:
                   "-Werror=non-modular-include-in-framework-module"]
             if s.yes("DEFINES_MODULE") and s.get("PRODUCT_MODULE_NAME"):
                 f.append("-fmodule-name=" + s.get("PRODUCT_MODULE_NAME"))
+        if s.yes("APPLICATION_EXTENSION_API_ONLY"):
+            f.append("-fapplication-extension")
         if s.yes("GCC_NO_COMMON_BLOCKS"):
             f.append("-fno-common")
         if s.yes("ENABLE_STRICT_OBJC_MSGSEND"):
@@ -1040,10 +1167,12 @@ class Build:
             f += ["-Xcc", "-D" + d]
         for x in self.search_flags(t, s):
             f += ["-Xcc", x]
+        if s.yes("APPLICATION_EXTENSION_API_ONLY"):
+            f.append("-application-extension")
         bh = s.get("SWIFT_OBJC_BRIDGING_HEADER")
         if bh:
             f += ["-import-objc-header", bh if os.path.isabs(bh) else os.path.join(s.get("SRCROOT"), bh)]
-        f += s.words("OTHER_SWIFT_FLAGS")
+        f += linux_macro_plugins(s.words("OTHER_SWIFT_FLAGS"))
         return f
 
     def compile_swift(self, t, s, files, objdir):
@@ -1069,7 +1198,7 @@ class Build:
             json.dump(ofm, fh)
         moddir = os.path.join(bpd, mod + ".swiftmodule")
         os.makedirs(moddir, exist_ok=True)
-        modfile = os.path.join(moddir, "arm64-apple-ios.swiftmodule")
+        modfile = os.path.join(moddir, "arm64-apple-ios%s.swiftmodule" % ("-simulator" if self.platform == "iphonesimulator" else ""))
         header = os.path.join(dsd, mod + "-Swift.h")
         cmd = ["swiftc", "-module-name", mod] + self.swift_flags(t, s)
         # like Xcode: library mode unless the module has a main.swift (apps use @main)
@@ -1156,7 +1285,7 @@ class Build:
 
     def copy_resource(self, t, s, p, dest):
         os.makedirs(dest, exist_ok=True)
-        if p.endswith(".xcassets"):
+        if p.endswith((".xcassets", ".icon")):  # an Icon Composer icon goes to actool too, as in Xcode
             self.assets.append(p)
         elif p.endswith(".storyboard"):
             self.storyboards.append(p)
@@ -1190,18 +1319,24 @@ class Build:
         d.setdefault("CFBundleName", s.get("PRODUCT_NAME"))
         d.setdefault("CFBundleInfoDictionaryVersion", "6.0")
         d.setdefault("CFBundleDevelopmentRegion", s.get("DEVELOPMENT_LANGUAGE", "en"))
-        if typ.endswith("application"):
+        if typ in EXECUTABLE_TYPES:
             d.setdefault("CFBundleExecutable", s.get("EXECUTABLE_NAME"))
-            d.setdefault("CFBundlePackageType", "APPL")
+            d.setdefault("CFBundlePackageType", s.get("PRODUCT_BUNDLE_PACKAGE_TYPE"))
             d["MinimumOSVersion"] = s.get("IPHONEOS_DEPLOYMENT_TARGET")
-            d["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
+            d["CFBundleSupportedPlatforms"] = [PLATFORMS[self.platform]]
             d["UIDeviceFamily"] = [int(x) for x in s.get("TARGETED_DEVICE_FAMILY", "1").split(",") if x.strip()]
             d["UIRequiredDeviceCapabilities"] = d.get("UIRequiredDeviceCapabilities") or ["arm64"]
-            d.update({"DTPlatformName": "iphoneos", "DTPlatformVersion": s.get("SDK_VERSION"),
+            d.update({"DTPlatformName": self.platform, "DTPlatformVersion": s.get("SDK_VERSION"),
                       "DTSDKName": s.get("SDK_NAME"), "DTSDKBuild": "", "DTXcode": XCODE_VERSION_NUMBER, "DTXcodeBuild": XCODE_BUILD,
                       "DTCompiler": "com.apple.compilers.llvm.clang.1_0", "DTPlatformBuild": "", "BuildMachineOSBuild": ""})
         else:
             d.setdefault("CFBundlePackageType", "BNDL")
+        if typ.endswith("app-extension") and self.a.bundle_id:
+            # an extension's identifier starts with its app's: follow the app's new one
+            for app in self.targets.values():
+                old = app["type"].endswith("application") and self.settings(app).get("PRODUCT_BUNDLE_IDENTIFIER")
+                if old and d.get("CFBundleIdentifier", "").startswith(old + "."):
+                    d["CFBundleIdentifier"] = self.a.bundle_id + d["CFBundleIdentifier"][len(old):]
         if typ.endswith("application"):
             for k, v in (self.partial_plist or {}).items():
                 d.setdefault(k, v)
@@ -1228,8 +1363,8 @@ class Build:
                 if ph["isa"] not in PHASES and ph.get("files"):
                     bad.append("%s: %s %s" % (n, ph["isa"], ph.get("name") or ""))
         if bad:
-            raise SystemExit("xcbuild: not supported (static libraries, resource bundles and the app only;"
-                             " no use_frameworks!, app extensions or Copy Files phases):\n  "
+            raise SystemExit("xcbuild: not supported (static libraries, resource bundles, the app and its"
+                             " extensions only; no use_frameworks!):\n  "
                              + "\n  ".join(b.rstrip() for b in bad))
 
     def build_target(self, name):
@@ -1249,14 +1384,19 @@ class Build:
             self.build_phases(t, s, typ, wrap)
             # objects of removed sources: out of the record and off the disk
             remove_objects(self.steps.prune(), s.get("TARGET_TEMP_DIR"))
+            if wrap and typ in WRAPPER_TYPES:
+                self.info_plist(t, s, wrap)
+                if typ.endswith("application") and self.platform == "iphonesimulator":
+                    self.sign_for_simulator(s, wrap)
+                    # the signature rewrote the executable the link step wrote: not a reason to relink
+                    self.steps.rewritten(wrap)
         finally:
             self.steps.save()
-        if wrap and (typ.endswith("bundle") or typ.endswith("application")):
-            self.info_plist(t, s, wrap)
         log("  done %s in %.1fs" % (name, time.time() - t0))
 
     def build_phases(self, t, s, typ, wrap):
         objs = []
+        linked = False
         for i, ph in enumerate(t["phases"]):
             isa = ph["isa"]
             if isa == "PBXShellScriptBuildPhase":
@@ -1268,15 +1408,57 @@ class Build:
             elif isa == "PBXResourcesBuildPhase" and wrap:
                 self.copy_resources(t, s, wrap)
                 self.compile_assets(t, s, wrap)
-            elif isa == "PBXFrameworksBuildPhase" and typ.endswith("application"):
+            elif isa == "PBXFrameworksBuildPhase" and typ in EXECUTABLE_TYPES:
                 self.link_app(t, s, objs, ph, wrap)
+                linked = True
+            elif isa == "PBXCopyFilesBuildPhase":
+                self.copy_files(t, s, ph, wrap)
+        if typ in EXECUTABLE_TYPES and not linked:  # no Frameworks phase: Xcode still links
+            self.link_app(t, s, objs, {"files": []}, wrap)
+
+    def copy_files(self, t, s, ph, wrap):
+        """A Copy Files phase (Embed Foundation Extensions, Embed Frameworks, ...): each file,
+        or the product of another target, into its folder in this product."""
+        if xcode_bool(ph.get("deployment_only")) and s.get("ACTION") != "install":
+            return
+        spec = int(ph.get("dst_subfolder") or 0)
+        sub = s.expand(ph.get("dst_path") or "")
+        if spec == 0:
+            base = sub
+        elif spec == 16:
+            base = os.path.join(s.get("BUILT_PRODUCTS_DIR"), sub)
+        elif spec in COPY_DESTINATIONS and wrap:
+            base = os.path.join(s.get("BUILT_PRODUCTS_DIR"), s.get(COPY_DESTINATIONS[spec]), sub)
+        else:
+            raise SystemExit("xcbuild: %s: Copy Files phase '%s' with destination %d is not supported"
+                             % (t["name"], ph.get("name") or "", spec))
+        for f in ph["files"]:
+            bp = f.get("built_product")
+            src = os.path.join(s.get("BUILT_PRODUCTS_DIR"), bp) if bp else f.get("path")
+            if not src or not os.path.lexists(src):
+                raise SystemExit("xcbuild: %s: %s copies %s, which is missing" % (t["name"], ph.get("name") or "Copy Files", src))
+            dst = os.path.join(base, os.path.basename(src))
+            log("  copy %s -> %s" % (os.path.basename(src), os.path.relpath(base, s.get("BUILT_PRODUCTS_DIR"))))
+            os.makedirs(base, exist_ok=True)
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                shutil.rmtree(dst)
+            elif os.path.lexists(dst):
+                os.remove(dst)
+            if os.path.isdir(src) and not os.path.islink(src):
+                ign = shutil.ignore_patterns("Headers", "PrivateHeaders") \
+                    if "RemoveHeadersOnCopy" in (f.get("settings") or {}).get("ATTRIBUTES", []) else None
+                shutil.copytree(src, dst, symlinks=True, ignore=ign)
+            else:
+                shutil.copy2(src, dst, follow_symlinks=False)
 
     def compile_assets(self, t, s, wrap):
         if self.assets:
-            actool = os.path.join(s.get("PLATFORM_DEVELOPER_BIN_DIR"), "actool")
+            # the SDK bundle has actool only in the device platform; it compiles for either
+            actool = os.path.join(self.devdir, "Platforms/iPhoneOS.platform/Developer/usr/bin/actool")
             partial = os.path.join(s.get("TARGET_TEMP_DIR"), "assetcatalog_generated_info.plist")
+            os.makedirs(os.path.dirname(partial), exist_ok=True)  # a target with no sources has none yet
             cmd = [actool, "--output-format", "human-readable-text", "--notices", "--warnings",
-                   "--platform", "iphoneos", "--minimum-deployment-target", s.get("IPHONEOS_DEPLOYMENT_TARGET"),
+                   "--platform", self.platform, "--minimum-deployment-target", s.get("IPHONEOS_DEPLOYMENT_TARGET"),
                    "--compress-pngs", "--output-partial-info-plist", partial]
             for fam in s.get("TARGETED_DEVICE_FAMILY", "1").split(","):
                 cmd += ["--target-device", {"1": "iphone", "2": "ipad"}.get(fam.strip(), "iphone")]
@@ -1344,7 +1526,15 @@ class Build:
         for p in s.words("FRAMEWORK_SEARCH_PATHS"):
             for q in expand_recursive(p):
                 cmd.append("-F" + q)
-        swiftlib = os.path.join(self.toolchain, "usr/lib/swift/iphoneos")
+        if s.get("PRODUCT_TYPE", "").endswith("app-extension"):
+            # an extension has no main: Foundation's NSExtensionMain runs it, as with Xcode
+            cmd += ["-fapplication-extension", "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain"]
+        xcent = self.simulator_entitlements(s)
+        if xcent:
+            # the simulator reads an app's entitlements from these sections, not from its signature
+            cmd += ["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__entitlements", "-Xlinker", xcent,
+                    "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__ents_der", "-Xlinker", xcent + ".der"]
+        swiftlib = os.path.join(self.toolchain, "usr/lib/swift", self.platform)
         cmd += ["-L" + swiftlib, "-L" + os.path.join(self.sdkroot, "usr/lib/swift")]
         cmd += objs
         for f in ph["files"]:
@@ -1358,7 +1548,7 @@ class Build:
         cmd += ["-dead_strip", "-fobjc-link-runtime"]
         # compiler-rt builtins (__isPlatformVersionAtLeast for @available), which Xcode's clang
         # links by itself; the SDK bundle has Apple's
-        rt = glob.glob(os.path.join(self.toolchain, "usr/lib/clang/*/lib/darwin/libclang_rt.ios.a"))
+        rt = glob.glob(os.path.join(self.toolchain, "usr/lib/clang/*/lib/darwin/libclang_rt.%s.a" % ("iossim" if self.platform == "iphonesimulator" else "ios")))
         cmd += rt[:1]
         cmd += [w for w in s.words("OTHER_LDFLAGS")]
         # the files the linker read (-l libraries found on the search paths too), as Xcode does
@@ -1375,6 +1565,150 @@ class Build:
         ins = read_dependency_info(info, cwd)
         if ins:
             self.steps.record(exe, cmd, ins + objs, since, [exe], cwd=cwd, skip=self.skip)
+
+    def simulator_entitlements(self, s):
+        """For a simulator build, the target's CODE_SIGN_ENTITLEMENTS with build settings
+        expanded, as Xcode's <product>-Simulated.xcent (XML) and its DER form; else None."""
+        src = s.get("CODE_SIGN_ENTITLEMENTS")
+        if self.platform != "iphonesimulator" or not src:
+            return None
+        src = src if os.path.isabs(src) else os.path.join(s.get("SRCROOT"), src)
+        with open(src, "rb") as f:
+            ents = plistlib.load(f)
+        def exp(v):
+            if isinstance(v, str):
+                return s.expand(v)
+            if isinstance(v, list):
+                return [exp(x) for x in v]
+            if isinstance(v, dict):
+                return {k: exp(x) for k, x in v.items()}
+            return v
+        ents = exp(ents)
+        out = os.path.join(s.get("TARGET_TEMP_DIR"), s.get("FULL_PRODUCT_NAME") + "-Simulated.xcent")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        data = plistlib.dumps(ents, fmt=plistlib.FMT_XML)
+        der = entitlements_der(ents)
+        for path, content in ((out, data), (out + ".der", der)):
+            if not os.path.exists(path) or open(path, "rb").read() != content:
+                with open(path, "wb") as f:
+                    f.write(content)
+        return out
+
+    def sign_for_simulator(self, s, wrap):
+        """Sign the app ad hoc, with its nested code (extensions, frameworks), as Xcode does
+        for the simulator ("Sign to Run Locally"); the entitlements are in the binaries."""
+        log("  sign ad hoc (simulator)")
+        self.run(["rcodesign", "sign", wrap])
+
+def der(tag, body):
+    n = len(body)
+    if n < 0x80:
+        ln = bytes([n])
+    else:
+        b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        ln = bytes([0x80 | len(b)]) + b
+    return bytes([tag]) + ln + body
+
+def entitlements_der(v, root=True):
+    """Entitlements in Apple's DER form (the __ents_der section and the DER entitlements
+    blob): booleans, integers, strings, arrays as SEQUENCE, dictionaries as [CONTEXT 16]
+    holding one SEQUENCE {key, value} per entry, sorted by key; the whole wrapped in
+    [APPLICATION 16] {INTEGER 1, dictionary}."""
+    if root:
+        return der(0x70, der(0x02, b"\x01") + entitlements_der(v, False))
+    if isinstance(v, bool):
+        return der(0x01, b"\xff" if v else b"\x00")
+    if isinstance(v, int):
+        # the fewest two's-complement bytes: 127 -> 7f, 128 -> 0080, -128 -> 80, -129 -> ff7f
+        return der(0x02, v.to_bytes((v if v >= 0 else ~v).bit_length() // 8 + 1, "big", signed=True))
+    if isinstance(v, str):
+        return der(0x0c, v.encode())
+    if isinstance(v, list):
+        return der(0x30, b"".join(entitlements_der(x, False) for x in v))
+    if isinstance(v, dict):
+        return der(0xb0, b"".join(der(0x30, der(0x0c, k.encode()) + entitlements_der(v[k], False)) for k in sorted(v)))
+    raise SystemExit("xcbuild: entitlement value of type %s is not supported" % type(v).__name__)
+
+MACHO_MAGICS = (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")
+_plugins = {}
+
+def linux_macro_plugins(flags):
+    """Swift macro plugins that a pod names by path (-load-plugin-executable PATH#MODULE) are
+    often macOS binaries in an npm package that ships the other platforms' builds as
+    optional dependencies, one package per platform (expo-modules-macros ->
+    @expo/modules-macros-linux-x64). Use that package's Linux binary of the same name."""
+    out = list(flags)
+    for i, v in enumerate(out[:-1]):
+        if v != "-load-plugin-executable":
+            continue
+        path, sep, mod = out[i + 1].partition("#")
+        if path not in _plugins:
+            _plugins[path] = find_linux_plugin(path)
+        if _plugins[path]:
+            out[i + 1] = _plugins[path] + sep + mod
+    return out
+
+def package_version(d):
+    try:
+        with open(os.path.join(d, "package.json")) as f:
+            return json.load(f).get("version")
+    except (OSError, ValueError):
+        return None
+
+def find_linux_plugin(path):
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) not in MACHO_MAGICS:
+                return None
+    except OSError:
+        return None
+    # the npm package that holds the binary, and its packages for other platforms
+    pkg = os.path.dirname(os.path.abspath(path))
+    while not os.path.exists(os.path.join(pkg, "package.json")):
+        up = os.path.dirname(pkg)
+        if up == pkg:
+            return None
+        pkg = up
+    with open(os.path.join(pkg, "package.json")) as f:
+        meta = json.load(f)
+    opt = meta.get("optionalDependencies") or {}
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
+    for name in sorted(n for n in opt if n.endswith("-linux-" + arch)):
+        d = os.path.realpath(pkg)
+        while True:  # Node's lookup: node_modules/NAME in each directory up from the package
+            for c in (os.path.join(d, "node_modules", name),
+                      os.path.join(d, name) if os.path.basename(d) == "node_modules" else None):
+                exe = c and os.path.join(c, os.path.basename(path))
+                if exe and os.path.isfile(exe) and os.access(exe, os.X_OK) \
+                        and package_version(c) == meta.get("version"):
+                    # only the build of the same version: the plugin's protocol and macros match
+                    with open(exe, "rb") as f:
+                        if f.read(4) == b"\x7fELF":
+                            log("  macro plugin: %s for %s" % (exe, path))
+                            return exe
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    return None
+
+def find_hermes_compiler(ws, rn_path):
+    """npm's hermes-compiler, as Node would resolve it from react-native: in the project's
+    node_modules (hoisted), or next to react-native's real directory in an isolated layout
+    (bun, pnpm: node_modules/.bun/react-native@V/node_modules/{react-native,hermes-compiler})."""
+    hoisted = os.path.join(ws, "..", "node_modules/hermes-compiler")
+    if rn_path:
+        d = os.path.realpath(rn_path if os.path.isabs(rn_path) else os.path.join(ws, rn_path))
+        while True:
+            for c in (os.path.join(d, "node_modules/hermes-compiler"),
+                      os.path.join(d, "hermes-compiler") if os.path.basename(d) == "node_modules" else None):
+                if c and os.path.exists(os.path.join(c, "package.json")):
+                    return c
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    return hoisted
 
 def remove_objects(paths, under):
     """Delete the object files (and their dependency files) among paths that are in the
@@ -1414,7 +1748,9 @@ def main():
     ap.add_argument("--configuration", default="Release")
     ap.add_argument("--target", action="append", help="build only these targets (and their dependencies)")
     ap.add_argument("--derived-data", default=None)
-    ap.add_argument("--sdk", default=os.path.expanduser("~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"))
+    ap.add_argument("--platform", choices=sorted(PLATFORMS), default="iphoneos",
+                    help="iphoneos (a device, the default) or iphonesimulator (arm64 only), as xcodebuild -sdk")
+    ap.add_argument("--sdk", default=None, help="the SDK's path (default: the platform's SDK in --developer-dir)")
     ap.add_argument("--developer-dir", default=os.path.expanduser("~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer"))
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--bundle-id", help="override the app's CFBundleIdentifier")

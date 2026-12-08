@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Linux stand-in for lipo: -info, -archs, FILE -verify_arch ARCH..., -thin|-extract ARCH -output OUT."""
+"""Linux stand-in for lipo: -info, -archs, FILE -verify_arch ARCH..., -thin|-extract ARCH -output OUT,
+-remove ARCH [-remove ARCH...] -output OUT FILE."""
 import struct, sys
 CPU = {0x0100000c: "arm64", 0x01000007: "x86_64", 12: "armv7", 7: "i386", 0x0200000c: "arm64_32"}
 def parse(p):
@@ -42,6 +43,31 @@ if a[0] in ("-info", "-archs"):
         elif fat: print("Architectures in the fat file: %s are: %s" % (f, archs))
         else: print("Non-fat file: %s is architecture: %s" % (f, archs))
     sys.exit(0)
+if a[0] == "-remove":  # CocoaPods' embed script strips the archs the build doesn't target
+    drop = []
+    while a and a[0] == "-remove":
+        drop.append(a[1]); a = a[2:]
+    if len(a) != 1 or out is None: sys.exit("lipo shim: usage: lipo -remove ARCH... -output OUT FILE")
+    fat, sl = parse(a[0])
+    if not fat: sys.exit("lipo: %s is not a fat file" % a[0])
+    keep = [x for x in sl if x[0] not in drop]
+    if not keep or len(keep) == len(sl):
+        sys.exit("lipo: %s: nothing to remove, or nothing left" % a[0])
+    if len(keep) == 1:
+        data = keep[0][1]
+    else:
+        # a fat file again (32-bit header): slices at offsets aligned to 2^align
+        hdr = struct.pack(">II", 0xcafebabe, len(keep))
+        off = 8 + 20 * len(keep)
+        entries, body = b"", b""
+        for name, d, ct, st, al in keep:
+            al = al or 14
+            pad = (-off) % (1 << al)
+            body += b"\0" * pad; off += pad
+            entries += struct.pack(">IIIII", ct, st, off, len(d), al)
+            body += d; off += len(d)
+        data = hdr + entries + body
+    open(out, "wb").write(data); sys.exit(0)
 if a[0] in ("-thin", "-extract"):
     arch, f = a[1], a[2]
     fat, sl = parse(f)

@@ -4,24 +4,14 @@ import os, sys, shutil
 DEV = os.environ.get("DEVELOPER_DIR") or os.path.expanduser("~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer")
 PLAT = {"iphoneos": "iPhoneOS", "iphonesimulator": "iPhoneSimulator", "macosx": "MacOSX"}
 a = sys.argv[1:]
-sdk = "iphoneos"
+sdk = None   # --sdk NAME|PATH; without it, SDKROOT (a name or a path), then iphoneos, as xcrun does
+show = None
 while a and a[0].startswith("-"):
     o = a.pop(0)
     if o in ("--sdk", "-sdk"):
         sdk = a.pop(0)
     elif o in ("--show-sdk-version", "--show-sdk-path", "--show-sdk-platform-path", "--show-sdk-platform-version", "--show-sdk-build-version"):
-        name = next((v for k, v in PLAT.items() if sdk.startswith(k)), "iPhoneOS")
-        plat = os.path.join(DEV, "Platforms", name + ".platform")
-        sdkp = os.path.join(plat, "Developer/SDKs", name + ".sdk")
-        ver = "27.0"
-        try:
-            import json
-            ver = json.load(open(os.path.join(sdkp, "SDKSettings.json")))["Version"]
-        except Exception:
-            pass
-        print({"--show-sdk-version": ver, "--show-sdk-path": sdkp, "--show-sdk-platform-path": plat,
-               "--show-sdk-platform-version": ver, "--show-sdk-build-version": ""}[o])
-        sys.exit(0)
+        show = o
     elif o in ("-f", "--find"):
         a.insert(0, "--find:")
         break
@@ -29,6 +19,27 @@ while a and a[0].startswith("-"):
         continue
     else:
         sys.exit("xcrun shim: unsupported option " + o)
+given = sdk is not None
+sdk = sdk or os.environ.get("SDKROOT") or "iphoneos"
+if os.path.isabs(sdk):
+    # an SDK's path: its platform from its name (.../iPhoneSimulator27.0.sdk)
+    base = os.path.basename(os.path.normpath(sdk)).lower()
+    name = next((v for k, v in PLAT.items() if base.startswith(k)), "iPhoneOS")
+    sdkp = sdk
+else:
+    name = next((v for k, v in PLAT.items() if sdk.lower().startswith(k)), "iPhoneOS")
+    sdkp = os.path.join(DEV, "Platforms", name + ".platform", "Developer/SDKs", name + ".sdk")
+plat = os.path.join(DEV, "Platforms", name + ".platform")
+if show:
+    ver = "27.0"
+    try:
+        import json
+        ver = json.load(open(os.path.join(sdkp, "SDKSettings.json")))["Version"]
+    except Exception:
+        pass
+    print({"--show-sdk-version": ver, "--show-sdk-path": sdkp, "--show-sdk-platform-path": plat,
+           "--show-sdk-platform-version": ver, "--show-sdk-build-version": ""}[show])
+    sys.exit(0)
 find = bool(a) and a[0] == "--find:"
 if find:
     a.pop(0)
@@ -42,4 +53,23 @@ if not path:
     sys.exit("xcrun: error: unable to find utility \"%s\"" % tool)
 if find:
     print(path); sys.exit(0)
-os.execv(path, [path] + a[1:])
+args = a[1:]
+if given:
+    os.environ["SDKROOT"] = sdkp  # as xcrun does for --sdk; else SDKROOT stays as it is
+if tool in ("clang", "clang++", "cc", "c++", "gcc", "g++"):
+    # Xcode's clang targets the SDK's platform by default; this one targets Linux. Give it
+    # the target and the SDK unless the command names them, and, for a link, the SDK
+    # bundle's ld64.lld (the toolchain's own lld refuses iOS).
+    triple = {"iPhoneOS": "arm64-apple-ios", "iPhoneSimulator": "arm64-apple-ios-simulator",
+              "MacOSX": "arm64-apple-macosx"}[name]
+    extra = []
+    if not any(x in ("-target", "--target", "-arch") or x.startswith("--target=") for x in args):
+        extra += ["-target", triple]
+    if "-isysroot" not in args and not any(x.startswith("--sysroot") for x in args):
+        extra += ["-isysroot", sdkp]
+    if not any(x in ("-c", "-E", "-S", "-M", "-MM", "-fsyntax-only") for x in args):
+        ld = os.path.join(os.path.dirname(DEV), "toolset/bin/ld64.lld")
+        if os.access(ld, os.X_OK):
+            extra += ["-fuse-ld=lld", "--ld-path=" + ld]
+    args = extra + args
+os.execv(path, [path] + args)
