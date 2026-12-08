@@ -140,7 +140,7 @@ case $sub in
             if $bc != "" and .UDID == $bc then .state = "Booted" else . end |
             if $empty != "" and .UDID == $empty then .deviceType = "" else . end) |
           map(select($booted == "" or .state == "Booted")) | group_by(.runtime) |
-          map({key: .[0].runtime, value: map({name, udid: .UDID, state, isAvailable: (.isAvailable // true),
+          map({key: .[0].runtime, value: map({name, udid: .UDID, state, isAvailable: (if has("isAvailable") then .isAvailable else true end),
             deviceTypeIdentifier: .deviceType})}) | {devices: from_entries}'
         ;;
       *) echo "unexpected simctl list $*" >&2; exit 99 ;;

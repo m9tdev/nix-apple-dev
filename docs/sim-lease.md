@@ -351,9 +351,12 @@ The guard shims enforce it for other programs too: any simctl call or
 xcodebuild destination that names a protected UDID (any case), or the exact
 name of a built-in protected sim (`GBO Wallet VM-test`, `iPhone Duo`), fails with exit
 status 77, with or without a live lease, unless it uses the protected device
-set (below) from outside any lease. The pooled iPhone Duo
-(`pool-duo-N`, `--device duo`) is a pool member and is not affected. Like
-every guard check, this covers only calls that find the shims on `PATH`.
+set (below) from outside any lease and is not `erase` or `delete`. A keyword
+`erase` or `delete` that would reach a protected sim is refused too (see
+[Use a protected simulator by hand](#use-a-protected-simulator-by-hand)). The
+pooled iPhone Duo (`pool-duo-N`, `--device duo`) is a pool member and is not
+affected. Like every guard check, this covers only calls that find the shims
+on `PATH`.
 
 Add more entries for one invocation with a comma- or space-separated list:
 
@@ -483,11 +486,22 @@ queue lock, so no `init` or `run` lists the sets while they change.
 
 #### Use a protected simulator by hand
 
-Outside any lease, simctl works on the protected set as usual, except that
-the guard refuses `erase` and `delete` of a protected simulator everywhere, so
-none is wiped by mistake. On the protected set it also refuses `erase` and
-`delete` of the keyword targets `all` and `unavailable` (in any case), which
-would include the protected simulators. Pass the set before the subcommand:
+Outside any lease, simctl works on the protected set as usual, except for
+`erase` and `delete`, so none is wiped by mistake. The guard refuses them, in
+any device set, lease or not:
+
+- on a protected simulator named by UDID or name;
+- on the keyword targets `all`, `booted` and `unavailable` (any case), when
+  the keyword would reach a protected simulator. On the protected set it
+  always would. In any other set, the default one included (before the move,
+  or after `protect-undo`), it does while a protected simulator there matches
+  the keyword: `all` while one is listed, `booted` while one is booted,
+  `unavailable` while one is unavailable. The guard lists that set once to
+  decide, and refuses if it cannot list it.
+
+Elsewhere, for example `xcrun simctl delete unavailable` once the protected
+simulators have moved, keyword calls pass as before. Pass the set before the
+subcommand:
 
 ```sh
 SET=~/Library/Developer/CoreSimulator/ProtectedDevices

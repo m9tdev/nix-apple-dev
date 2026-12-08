@@ -160,15 +160,32 @@ refuse_protected_set() {
   exit 77
 }
 
-# refuse_protected_group SUBCOMMAND TARGET: erase or delete of a keyword target
-# (all, unavailable) on the protected set, which would include its protected
-# simulators. Refused for everyone, lease or not.
+# refuse_protected_group SUBCOMMAND TARGET WHERE: erase or delete of a keyword
+# target (all, booted, unavailable) that would reach a protected simulator in
+# WHERE (the device set it names). Refused for everyone, lease or not.
 refuse_protected_group() {
-  local subcommand=$1 target=$2
-  record_refusal - "simctl --set (protected device set) $subcommand $target"
-  guard_log "refusing 'simctl --set ... $subcommand $target': on the protected device set, '$target' would $subcommand the protected simulators too."
+  local subcommand=$1 target=$2 where=$3
+  record_refusal - "simctl $subcommand $target ($where)"
+  guard_log "refusing 'simctl $subcommand $target': in $where, '$target' would $subcommand a protected simulator too."
   guard_log "name the simulator to $subcommand by UDID; protected simulators are never erased or deleted."
   exit 77
+}
+
+# keyword_reaches_protected KEYWORD OPTION...: in the device set that
+# `simctl OPTION...` uses, KEYWORD (all, booted or unavailable) names a
+# protected simulator: one is listed, booted, or unavailable. Also true when
+# the set cannot be listed: the guard does not let a destructive keyword
+# through unchecked.
+keyword_reaches_protected() {
+  local keyword=${1,,} json protected
+  shift
+  json=$("$REAL_XCRUN" simctl "$@" list devices --json 2>/dev/null) || return 0
+  protected=$(printf '%s\n' "${PROTECTED_UDIDS[@]}" | "$JQ" -R 'ascii_upcase' | "$JQ" -sc .)
+  # shellcheck disable=SC2016 # jq's own variables
+  "$JQ" -e --arg k "$keyword" --argjson p "$protected" '
+    any(.devices[]?[]?; (.udid | ascii_upcase) as $u | any($p[]; . == $u) and
+      ($k == "all" or ($k == "booted" and .state == "Booted") or
+        ($k == "unavailable" and .isAvailable == false)))' <<<"$json" >/dev/null 2>&1 || [[ $? -gt 1 ]]
 }
 
 # is_protected_target TARGET: TARGET names a protected simulator, by UDID (any
@@ -443,7 +460,7 @@ argent_allowed() {
 check_simctl() {
   local -a args=("$@") targets=()
   local i=0 subcommand='' arg index all_targets=0 protected_set=0
-  local -a set_paths=()
+  local -a set_paths=() options=()
   while ((i < ${#args[@]})); do
     case ${args[i]} in
       --set)
@@ -457,6 +474,7 @@ check_simctl() {
       --profiles) i=$((i + 2)) ;;
       -*) i=$((i + 1)) ;;
       *)
+        options=("${args[@]:0:i}")
         subcommand=${args[i]}
         i=$((i + 1))
         break
@@ -496,12 +514,20 @@ check_simctl() {
     fi
   done
   ((${#targets[@]} > 0)) || return 0
-  # On the protected set, erase or delete of a keyword target would reach the
-  # protected sims too: refused in any case, lease or not.
-  if ((protected_set)) && [[ $subcommand == erase || $subcommand == delete ]]; then
+  # Erase or delete of a keyword target, in any case, lease or not. On the
+  # protected set it always reaches the protected sims. In any other set it
+  # does while one of them is still there (before protect-migrate, or after
+  # protect-undo) and the keyword names it.
+  if [[ $subcommand == erase || $subcommand == delete ]]; then
     for arg in "${targets[@]}"; do
       case ${arg,,} in
-        all | unavailable) refuse_protected_group "$subcommand" "$arg" ;;
+        all | booted | unavailable)
+          if ((protected_set)); then
+            refuse_protected_group "$subcommand" "$arg" "the protected device set"
+          elif keyword_reaches_protected "$arg" "${options[@]}"; then
+            refuse_protected_group "$subcommand" "$arg" "this device set"
+          fi
+          ;;
       esac
     done
   fi
