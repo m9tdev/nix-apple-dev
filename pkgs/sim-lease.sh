@@ -23,7 +23,7 @@ CURRENT_UDID=
 CURRENT_NAME=
 CURRENT_STARTED=
 CURRENT_TOKEN=
-# The xcrun/simctl guard shims, put first on PATH for a lease's command. Set by
+# The xcrun/simctl/xcodebuild guard shims, put first on PATH for a lease's command. Set by
 # the packaging; without it the command runs with the caller's PATH.
 GUARD_DIR=${GUARD_DIR:-}
 CAPACITY_ANNOUNCED=0
@@ -199,14 +199,14 @@ new_lease_token() {
   od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
 }
 
-# How many simctl calls the guard refused on this lease's sim.
+# How many calls (simctl, xcodebuild) the guard refused on this lease's sim.
 report_refusals() {
   local count
   [[ -n $CURRENT_TOKEN && -f $STATE_DIR/guard.log ]] || return 0
   # Lines with a fifth field record calls the guard let through, not refusals.
   count=$(grep -F -- "$CURRENT_TOKEN" "$STATE_DIR/guard.log" | grep -vcF -- $'\tallowed: ' || true)
   if [[ $count =~ ^[1-9][0-9]*$ ]]; then
-    log "warning: refused $count simctl calls on this sim from outside the lease (see $STATE_DIR/guard.log)"
+    log "warning: refused $count calls on this sim from outside the lease (see $STATE_DIR/guard.log)"
   fi
 }
 

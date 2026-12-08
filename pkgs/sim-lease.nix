@@ -11,9 +11,10 @@
 }:
 
 let
-  # The xcrun/simctl shims. They hand everything to the next xcrun on PATH
-  # unchanged, except simctl calls on a sim leased to another process. They do
-  # not change PATH: jq is called by its store path.
+  # The xcrun/simctl/xcodebuild shims. They hand everything to the next xcrun
+  # (or xcodebuild) on PATH unchanged, except simctl calls and xcodebuild
+  # destinations on a sim leased to another process or protected. They do not
+  # change PATH: jq is called by its store path.
   guard = runCommand "sim-lease-guard" { } ''
     mkdir -p $out/bin $out/libexec
     {
@@ -25,6 +26,7 @@ let
     chmod +x $out/libexec/sim-lease-guard
     ln -s ../libexec/sim-lease-guard $out/bin/xcrun
     ln -s ../libexec/sim-lease-guard $out/bin/simctl
+    ln -s ../libexec/sim-lease-guard $out/bin/xcodebuild
   '';
 
   sim-lease = writeShellApplication {

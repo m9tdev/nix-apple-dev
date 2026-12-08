@@ -1,15 +1,19 @@
 # shellcheck shell=bash
-# xcrun and simctl shim for the sim-lease pool (installed as bin/xcrun and
-# bin/simctl). It refuses simctl calls that target a leased pool simulator
-# from any process that does not hold that lease, and the ambiguous `booted`
-# and `all` targets while any lease is live. Everything else is handed
-# unchanged to the next xcrun on PATH.
+# xcrun, simctl and xcodebuild shim for the sim-lease pool (installed as
+# bin/xcrun, bin/simctl and bin/xcodebuild). It refuses simctl calls, and
+# xcodebuild -destination specifiers, that target a leased pool simulator from
+# any process that does not hold that lease, and the ambiguous `booted` and
+# `all` simctl targets while any lease is live. It refuses every call that
+# names a protected simulator (sim-lease-protected.sh), by UDID or by name,
+# whatever the lease state. Everything else is handed unchanged to the next
+# xcrun (or xcodebuild) on PATH.
 #
 # A lease is held by the process tree of `sim-lease run`: it exports
 # SIM_LEASE_TOKEN, which matches the token in its lease record. This guards
 # against mistakes (a stale UDID, a helper outside the lease), not against a
-# determined caller: anything that calls the real xcrun or simctl by absolute
-# path, or talks to CoreSimulator directly, is not seen here.
+# determined caller: anything that calls the real xcrun, simctl or xcodebuild
+# by absolute path (/usr/bin/xcrun), or talks to CoreSimulator directly, is
+# not seen here.
 #
 # One caller outside the lease is let through: the daemon of argent (the npm
 # package @swmansion/argent, a simulator automation tool), on the UDID of the
@@ -26,6 +30,7 @@ GUARD_MARKER='# sim-lease-guard: shim for xcrun and simctl'
 GUARD_STATE_DIR=${SIM_LEASE_STATE_DIR:-/tmp/sim-lease}
 GUARD_TOOL=${0##*/}
 REAL_XCRUN=
+REAL_XCODEBUILD=
 LEASE_UDIDS=()
 LEASE_NAMES=()
 LEASE_PIDS=()
@@ -52,18 +57,24 @@ is_guard() {
   [[ $line2 == "$GUARD_MARKER" ]]
 }
 
-find_real_xcrun() {
-  local dir candidate
+# find_real_tool NAME: print the first NAME on PATH that is not this shim (or
+# another copy of it).
+find_real_tool() {
+  local name=$1 dir candidate
   local -a dirs
   IFS=: read -r -a dirs <<<"$PATH"
   for dir in "${dirs[@]}"; do
-    candidate=${dir:-.}/xcrun
+    candidate=${dir:-.}/$name
     [[ -f $candidate && -x $candidate ]] || continue
     is_guard "$candidate" && continue
-    REAL_XCRUN=$candidate
+    printf '%s\n' "$candidate"
     return 0
   done
   return 1
+}
+
+find_real_xcrun() {
+  REAL_XCRUN=$(find_real_tool xcrun)
 }
 
 # Live leases of every pool prefix under the state directory. A record whose
@@ -94,7 +105,7 @@ record_refusal() {
   local token=$1 command=$2 now
   printf -v now '%(%Y-%m-%dT%H:%M:%S%z)T' -1
   printf '%s\t%s\tpid=%s ppid=%s\t%s\n' "$now" "$token" "$$" "$PPID" "$command" \
-    >>"$GUARD_STATE_DIR/guard.log" 2>/dev/null || true
+    2>/dev/null >>"$GUARD_STATE_DIR/guard.log" || true
 }
 
 # A call on a leased sim let through for argent's daemon, logged for audits:
@@ -106,7 +117,7 @@ record_allowance() {
   local client=''
   [[ -z $ARGENT_CLIENT ]] || client=" for client PID $ARGENT_CLIENT in this lease"
   printf '%s\t%s\tpid=%s ppid=%s\t%s\tallowed: argent daemon %s %s%s\n' "$now" "$token" "$$" "$PPID" \
-    "$command" "$ARGENT_EXE" "$ARGENT_SCRIPT" "$client" >>"$GUARD_STATE_DIR/guard.log" 2>/dev/null || true
+    "$command" "$ARGENT_EXE" "$ARGENT_SCRIPT" "$client" 2>/dev/null >>"$GUARD_STATE_DIR/guard.log" || true
 }
 
 refuse_target() {
@@ -122,6 +133,32 @@ refuse_ambiguous() {
   record_refusal - "simctl $subcommand $target"
   guard_log "refusing 'simctl $subcommand $target': '$target' can resolve to a leased pool simulator while ${#LEASE_UDIDS[@]} sim-lease lease(s) are live."
   guard_log "name the simulator by UDID (inside 'sim-lease run', use SIM_UDID)."
+  exit 77
+}
+
+# refuse_protected COMMAND TARGET: TARGET (a UDID or a name in COMMAND) is a
+# protected simulator. Refused for everyone, lease holders included.
+refuse_protected() {
+  local command=$1 target=$2
+  record_refusal - "$command"
+  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call may name it, inside or outside a lease."
+  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports."
+  exit 77
+}
+
+# is_protected_target TARGET: TARGET names a protected simulator, by UDID (any
+# case) or by name.
+is_protected_target() {
+  is_protected_udid "$1" || is_protected_name "$1"
+}
+
+# refuse_xcodebuild_target INDEX DESTINATION: the -destination names the sim
+# of lease INDEX, and this process does not hold that lease.
+refuse_xcodebuild_target() {
+  local index=$1 destination=$2
+  record_refusal "${LEASE_TOKENS[index]}" "xcodebuild -destination $destination"
+  guard_log "refusing 'xcodebuild -destination $destination': ${LEASE_NAMES[index]} (${LEASE_UDIDS[index]}) is leased to sim-lease PID ${LEASE_PIDS[index]} since ${LEASE_STARTED[index]:-unknown}, and this process does not hold that lease."
+  guard_log "build or test on a pool simulator only inside 'sim-lease run -- COMMAND', with -destination \"platform=iOS Simulator,id=\$SIM_UDID\"; a UDID saved by an earlier lease is stale."
   exit 77
 }
 
@@ -412,6 +449,12 @@ check_simctl() {
     fi
   done
   ((${#targets[@]} > 0)) || return 0
+  # Protected sims first: refused whether or not any lease is live.
+  for arg in "${targets[@]}"; do
+    if is_protected_target "$arg"; then
+      refuse_protected "simctl $subcommand $arg" "$arg"
+    fi
+  done
   load_leases || return 0
 
   for arg in "${targets[@]}"; do
@@ -435,9 +478,96 @@ check_simctl() {
   done
 }
 
+# trim TEXT: TEXT without leading and trailing whitespace.
+trim() {
+  local text=$1
+  text=${text#"${text%%[![:space:]]*}"}
+  printf '%s' "${text%"${text##*[![:space:]]}"}"
+}
+
+# check_xcodebuild ARG...: the arguments after `xcodebuild`. Every
+# -destination specifier (`-destination SPEC` or `-destination=SPEC`, also
+# with `--`; SPEC a comma-separated list of KEY=VALUE, a value optionally in
+# one pair of quotes) is checked by its id= and name= values: a protected sim
+# is refused always, and a leased sim unless this process holds that lease.
+# UDIDs match in any case; names match exactly, as simulator names are
+# case-sensitive. Specifiers without a device (generic/platform=iOS) pass.
+check_xcodebuild() {
+  local -a args=("$@") specs=() fields=() ids=() names=()
+  local i=0 spec field key value index
+  while ((i < ${#args[@]})); do
+    case ${args[i]} in
+      -destination | --destination)
+        specs+=("${args[i + 1]:-}")
+        i=$((i + 2))
+        ;;
+      -destination=* | --destination=*)
+        specs+=("${args[i]#*destination=}")
+        i=$((i + 1))
+        ;;
+      *) i=$((i + 1)) ;;
+    esac
+  done
+  ((${#specs[@]} > 0)) || return 0
+  for spec in "${specs[@]}"; do
+    IFS=, read -r -a fields <<<"$spec"
+    for field in "${fields[@]}"; do
+      [[ $field == *=* ]] || continue
+      key=$(trim "${field%%=*}")
+      value=$(trim "${field#*=}")
+      # One pair of surrounding quotes, as in id="UDID" or name='NAME'.
+      if ((${#value} >= 2)); then
+        case $value in
+          \"*\" | \'*\') value=$(trim "${value:1:${#value}-2}") ;;
+        esac
+      fi
+      [[ -n $value ]] || continue
+      case ${key,,} in
+        id) ids+=("$value") ;;
+        name) names+=("$value") ;;
+      esac
+    done
+  done
+  for value in "${ids[@]}"; do
+    if is_protected_target "$value"; then
+      refuse_protected "xcodebuild -destination id=$value" "$value"
+    fi
+  done
+  for value in "${names[@]}"; do
+    if is_protected_target "$value"; then
+      refuse_protected "xcodebuild -destination name=$value" "$value"
+    fi
+  done
+  load_leases || return 0
+  for index in "${!LEASE_UDIDS[@]}"; do
+    # A lease without a token cannot be told apart from its holder (see check_simctl).
+    [[ -n ${LEASE_TOKENS[index]} ]] || continue
+    [[ ${SIM_LEASE_TOKEN:-} != "${LEASE_TOKENS[index]}" ]] || continue
+    for value in "${ids[@]}"; do
+      if [[ ${value^^} == "${LEASE_UDIDS[index]^^}" ]]; then
+        refuse_xcodebuild_target "$index" "id=$value"
+      fi
+    done
+    for value in "${names[@]}"; do
+      if [[ $value == "${LEASE_NAMES[index]}" ]]; then
+        refuse_xcodebuild_target "$index" "name=$value"
+      fi
+    done
+  done
+  return 0
+}
+
 guard_main() {
   local -a args=("$@")
   local i=0 tool=''
+  if [[ $GUARD_TOOL == xcodebuild ]]; then
+    if ! REAL_XCODEBUILD=$(find_real_tool xcodebuild); then
+      guard_log "no xcodebuild found on PATH besides this guard"
+      exit 127
+    fi
+    check_xcodebuild "$@"
+    exec "$REAL_XCODEBUILD" "$@"
+  fi
   if ! find_real_xcrun; then
     guard_log "no xcrun found on PATH besides this guard"
     exit 127
@@ -469,9 +599,10 @@ guard_main() {
         ;;
     esac
   done
-  if [[ ${tool##*/} == simctl ]]; then
-    check_simctl "${args[@]:i}"
-  fi
+  case ${tool##*/} in
+    simctl) check_simctl "${args[@]:i}" ;;
+    xcodebuild) check_xcodebuild "${args[@]:i}" ;;
+  esac
   exec "$REAL_XCRUN" "$@"
 }
 

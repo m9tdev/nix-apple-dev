@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Guard tests for sim-lease: the xcrun/simctl shims shipped next to sim-lease
-# must refuse simctl calls on a leased pool sim from anyone but its lease, and
-# refuse the ambiguous `booted` and `all` targets while a lease is live. The
+# Guard tests for sim-lease: the xcrun/simctl/xcodebuild shims shipped next to
+# sim-lease must refuse simctl calls, and xcodebuild destinations, on a leased
+# pool sim from anyone but its lease, and refuse the ambiguous `booted` and
+# `all` targets while a lease is live. Protected sims are refused always. The
 # lease holder itself, sim-lease's own calls, and other simulators are not
-# affected. Runs against a stateful fake xcrun, simslim and plutil.
+# affected. Runs against a stateful fake xcrun, simslim and plutil, and a fake
+# xcodebuild; the protected UDIDs only ever reach these fakes.
 #
 # The main case: a helper outside the lease (for example one whose own lease
 # is still queued, or one that read a stale UDID left by an earlier lease)
@@ -57,7 +59,8 @@ fail() {
   exit 1
 }
 
-[[ -x $GUARD/xcrun && -x $GUARD/simctl ]] || fail "no xcrun/simctl guard shims next to $SIM_LEASE"
+[[ -x $GUARD/xcrun && -x $GUARD/simctl && -x $GUARD/xcodebuild ]] ||
+  fail "no xcrun/simctl/xcodebuild guard shims next to $SIM_LEASE"
 
 cat >"$TMP/bin/fake-lib" <<'SH'
 exec 7>>"$FAKE/devices.lock"
@@ -149,6 +152,15 @@ cat >"$TMP/bin/plutil" <<'SH'
 cat "${!#}"
 SH
 
+# The real xcodebuild stand-in: it records every call in the trace and exits 0,
+# so a build or test the guard should have refused shows up as a trace entry.
+cat >"$TMP/bin/xcodebuild" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'xcodebuild %s\n' "$*" >>"$XCRUN_TRACE"
+exit 0
+SH
+
 cat >"$TMP/bin/simslim" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -158,7 +170,7 @@ case $1 in
   *) echo "unexpected simslim $*" >&2; exit 99 ;;
 esac
 SH
-chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim"
+chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim" "$TMP/bin/xcodebuild"
 # The fake is the "real" xcrun; the guard goes in front only where a test says so.
 export PATH=$TMP/bin:$PATH
 GUARDED_PATH=$GUARD:$PATH
@@ -218,6 +230,7 @@ PATH=$GUARDED_PATH "$SIM_LEASE" run -- sh -c '
   xcrun simctl install "$SIM_UDID" /tmp/Holder.app || rc=11
   xcrun simctl launch "$SIM_UDID" com.example.holder || rc=12
   simctl io "$SIM_UDID" screenshot /dev/null || rc=13
+  xcodebuild -destination "platform=iOS Simulator,id=$SIM_UDID" test || rc=14
   echo "$rc" >"'"$TMP"'/holder-rc"
   echo "$SIM_UDID" >"'"$TMP"'/ready"
   while [ ! -e "'"$TMP"'/go" ]; do sleep 0.1; done' >"$TMP/lease.out" 2>&1 &
@@ -231,6 +244,8 @@ done
 [[ $(cat "$TMP/ready") == "$IPHONE_1" ]] || fail "unexpected leased sim $(cat "$TMP/ready")"
 [[ $(cat "$TMP/holder-rc") == 0 ]] || fail "the lease holder's own simctl calls failed (code $(cat "$TMP/holder-rc")): $(cat "$TMP/lease.out")"
 grep -q '^Holder$' "$FAKE/apps/$IPHONE_1" || fail "the holder's install did not reach the sim"
+grep -q "^xcodebuild .*id=$IPHONE_1" "$XCRUN_TRACE" ||
+  fail "the holder's own xcodebuild on its sim did not reach the real tool: $(cat "$XCRUN_TRACE")"
 : >"$XCRUN_TRACE"
 
 # 2. The main case: a helper whose own lease is still queued, or which read a
@@ -330,6 +345,91 @@ outside simctl keychain pool-test-iphone-2 reset
 [[ $RC -eq 0 ]] || fail "a lease without a token blocked its own holder: $OUT"
 drop_fake_lease "$IPHONE_2"
 
+# 4d. xcodebuild goes through the guard too. A build or test whose
+#     -destination names a leased sim, by UDID or by its pool name, is refused
+#     from outside the lease; the lease holder's own build on $SIM_UDID (in 1)
+#     is not. Builds on other sims and generic destinations pass.
+: >"$XCRUN_TRACE"
+outside xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test -scheme App
+expect_refused 'xcodebuild -destination id= on a leased sim'
+[[ $RC -eq 77 ]] || fail "xcodebuild on a leased sim exited $RC, not 77"
+grep -q "$IPHONE_1" <<<"$OUT" || fail "the xcodebuild refusal does not name the UDID: $OUT"
+outside xcodebuild test -scheme App -destination 'platform=iOS Simulator,id='"${IPHONE_1,,}"
+expect_refused 'xcodebuild -destination with a lower-case leased UDID'
+outside xcodebuild -destination 'platform=iOS Simulator,name=pool-test-iphone-1' test
+expect_refused 'xcodebuild -destination name= on a leased sim'
+outside xcodebuild -destination='platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcodebuild -destination=SPEC on a leased sim'
+outside xcrun xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcrun xcodebuild -destination on a leased sim'
+outside xcrun -sdk iphonesimulator xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcrun -sdk iphonesimulator xcodebuild -destination on a leased sim'
+# Every specifier counts, not only the first or the last.
+outside xcodebuild -destination 'generic/platform=iOS' -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'a leased id= after a generic destination'
+outside xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" -destination 'generic/platform=iOS' test
+expect_refused 'a leased id= before a generic destination'
+# The double-dash spelling, and quoted values, name the same sim.
+outside xcodebuild --destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcodebuild --destination SPEC on a leased sim'
+outside xcodebuild --destination='platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcodebuild --destination=SPEC on a leased sim'
+outside xcodebuild -destination 'platform=iOS Simulator,id="'"$IPHONE_1"'"' test
+expect_refused 'xcodebuild with a double-quoted leased id'
+outside xcodebuild -destination "platform=iOS Simulator,id='$IPHONE_1'" test
+expect_refused 'xcodebuild with a single-quoted leased id'
+outside xcodebuild -destination 'platform=iOS Simulator,name="pool-test-iphone-1"' test
+expect_refused 'xcodebuild with a double-quoted leased name'
+# Another live lease's token does not open this lease's sim.
+fake_lease "$IPHONE_2" '{name: "pool-test-iphone-2", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
+outside env SIM_LEASE_TOKEN=feedfacefeedfacefeedfacefeedface \
+  xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused "xcodebuild on a leased sim with another lease's token"
+drop_fake_lease "$IPHONE_2"
+grep -q "$IPHONE_1" "$XCRUN_TRACE" && fail "a refused xcodebuild reached the real tool: $(cat "$XCRUN_TRACE")"
+outside xcodebuild -destination 'platform=iOS Simulator,id='"$OTHER" build
+[[ $RC -eq 0 ]] || fail "xcodebuild on a non-pool sim was blocked: $OUT"
+outside xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_2" build
+[[ $RC -eq 0 ]] || fail "xcodebuild on a free pool sim was blocked: $OUT"
+outside xcodebuild -destination 'generic/platform=iOS' build
+[[ $RC -eq 0 ]] || fail "xcodebuild with a generic destination was blocked: $OUT"
+outside xcodebuild -version
+[[ $RC -eq 0 ]] || fail "xcodebuild -version was blocked: $OUT"
+
+# 4e. The protected-UDID blocklist: the base iPhone Duo ($DUO_BASE) and GBO
+#     Wallet VM-test ($GBO) are refused by every shim, by UDID (any case) or by
+#     name, whatever the lease state. Nothing reaches the real tool.
+: >"$XCRUN_TRACE"
+for blocked in "$DUO_BASE" "$GBO" "${GBO,,}"; do
+  outside xcrun simctl boot "$blocked"
+  expect_refused "xcrun simctl boot on blocklisted $blocked"
+  [[ $RC -eq 77 ]] || fail "a blocklisted UDID exited $RC, not 77"
+  outside simctl shutdown "$blocked"
+  expect_refused "simctl shutdown on blocklisted $blocked"
+  outside xcrun simctl spawn "$blocked" launchctl list
+  expect_refused "simctl spawn on blocklisted $blocked"
+  outside xcodebuild -destination 'platform=iOS Simulator,id='"$blocked" test
+  expect_refused "xcodebuild on blocklisted $blocked"
+done
+outside xcrun simctl boot 'iPhone Duo'
+expect_refused 'simctl boot on the base iPhone Duo by name'
+outside xcrun simctl erase 'GBO Wallet VM-test'
+expect_refused 'simctl erase on GBO Wallet VM-test by name'
+outside xcodebuild -destination 'platform=iOS Simulator,name=iPhone Duo' test
+expect_refused 'xcodebuild on the base iPhone Duo by name'
+outside xcodebuild -destination 'platform=iOS Simulator,name="iPhone Duo"' test
+expect_refused 'xcodebuild on the base iPhone Duo by double-quoted name'
+outside xcodebuild --destination "platform=iOS Simulator,id='$GBO'" test
+expect_refused 'xcodebuild --destination on GBO Wallet by single-quoted UDID'
+# The lease token does not open a blocklisted sim either.
+outside env SIM_LEASE_TOKEN="$(jq -r .token "$TMP/state/pool-test-/leases/$IPHONE_1")" \
+  xcrun simctl boot "$DUO_BASE"
+expect_refused 'a blocklisted UDID with a live lease token'
+if grep -vE '^simctl list ' "$XCRUN_TRACE" | grep -q .; then
+  fail "a blocklisted call reached the real tool: $(cat "$XCRUN_TRACE")"
+fi
+[[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
+
 # 5. The lease releases cleanly through the guard (its own cleanup is not
 #    refused), and reports how many outside calls on its sim were refused.
 touch "$TMP/go"
@@ -337,7 +437,7 @@ wait "$LEASE_PID" || fail "the lease failed: $(cat "$TMP/lease.out")"
 LEASE_PID=
 [[ $(state_of "$IPHONE_1") == Shutdown ]] || fail "the lease left its sim $(state_of "$IPHONE_1")"
 grep -q "^simctl uninstall $IPHONE_1 Holder" "$XCRUN_TRACE" || fail "release did not wipe the holder's app"
-grep -q 'refused 11 simctl calls on this sim from outside the lease' "$TMP/lease.out" ||
+grep -q 'refused 25 calls on this sim from outside the lease' "$TMP/lease.out" ||
   fail "release did not report the refused calls: $(cat "$TMP/lease.out")"
 [[ -z $(ls -A "$TMP/state/pool-test-/leases") ]] || fail "lease records left"
 
@@ -345,6 +445,11 @@ grep -q 'refused 11 simctl calls on this sim from outside the lease' "$TMP/lease
 #    lease without a token still makes it ambiguous.
 outside xcrun simctl io booted screenshot /dev/null
 [[ $RC -eq 0 ]] || fail "booted was refused with no live lease: $OUT"
+# The blocklist holds with no live lease too.
+outside xcrun simctl boot "$DUO_BASE"
+expect_refused 'a blocklisted UDID with no live lease'
+outside xcodebuild -destination 'platform=iOS Simulator,id='"$GBO" test
+expect_refused 'xcodebuild on a blocklisted UDID with no live lease'
 fake_lease "$IPHONE_2" '{name: "pool-test-iphone-2", state: "running"}'
 outside xcrun simctl io booted screenshot /dev/null
 expect_refused 'booted while a lease without a token is live'
@@ -480,7 +585,7 @@ touch "$FAKE/resume"
 wait "$LEASE_PID" || fail "the second lease failed: $(cat "$TMP/lease-8.out")"
 LEASE_PID=
 rm -f "$FAKE/pause" "$FAKE/paused" "$FAKE/resume"
-grep -q 'refused 1 simctl calls on this sim from outside the lease' "$TMP/lease-8.out" ||
+grep -q 'refused 1 calls on this sim from outside the lease' "$TMP/lease-8.out" ||
   fail "the release report miscounted refusals: $(cat "$TMP/lease-8.out")"
 [[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
 
@@ -833,7 +938,7 @@ if grep -vE '^simctl list ' "$XCRUN_TRACE" |
 fi
 drop_fake_lease "$OTHER_POOL"
 end_lease
-grep -q 'refused 18 simctl calls on this sim from outside the lease' "$Q/lease.out" ||
+grep -q 'refused 18 calls on this sim from outside the lease' "$Q/lease.out" ||
   fail "the release report miscounted refusals: $(grep refused "$Q/lease.out")"
 kill "$DAEMON"
 DAEMON=
