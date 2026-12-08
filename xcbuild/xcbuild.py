@@ -758,7 +758,7 @@ class Build:
                 return
         with open(os.path.join(pods, "Manifest.lock")) as f:
             m = re.search(r"hermes-engine \(([^)]+)\)", f.read())
-        npm = os.path.join(self.ws, "..", "node_modules/hermes-compiler")
+        npm = find_hermes_compiler(self.ws, s.get("REACT_NATIVE_PATH"))
         lin = os.path.abspath(os.path.join(npm, "hermesc/linux64-bin/hermesc"))
         ver = None
         if os.path.exists(lin):
@@ -1526,6 +1526,24 @@ def entitlements_der(v, root=True):
     if isinstance(v, dict):
         return der(0xb0, b"".join(der(0x30, der(0x0c, k.encode()) + entitlements_der(v[k], False)) for k in sorted(v)))
     raise SystemExit("xcbuild: entitlement value of type %s is not supported" % type(v).__name__)
+
+def find_hermes_compiler(ws, rn_path):
+    """npm's hermes-compiler, as Node would resolve it from react-native: in the project's
+    node_modules (hoisted), or next to react-native's real directory in an isolated layout
+    (bun, pnpm: node_modules/.bun/react-native@V/node_modules/{react-native,hermes-compiler})."""
+    hoisted = os.path.join(ws, "..", "node_modules/hermes-compiler")
+    if rn_path:
+        d = os.path.realpath(rn_path if os.path.isabs(rn_path) else os.path.join(ws, rn_path))
+        while True:
+            for c in (os.path.join(d, "node_modules/hermes-compiler"),
+                      os.path.join(d, "hermes-compiler") if os.path.basename(d) == "node_modules" else None):
+                if c and os.path.exists(os.path.join(c, "package.json")):
+                    return c
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    return hoisted
 
 def remove_objects(paths, under):
     """Delete the object files (and their dependency files) among paths that are in the

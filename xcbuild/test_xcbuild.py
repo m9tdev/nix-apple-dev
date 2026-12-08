@@ -668,11 +668,13 @@ class Hermesc(unittest.TestCase):
     def version(self, v):
         write(os.path.join(self.npm, "package.json"), json.dumps({"version": v}))
 
-    def swap(self):
+    def swap(self, rn_path=None):
         b = x.Build.__new__(x.Build)
         b.ws = self.ws
         s = x.Settings({})
         s.layer_dict({"PODS_ROOT": self.pods})
+        if rn_path:
+            s.layer_dict({"REACT_NATIVE_PATH": rn_path})
         with mock.patch.object(x, "log"):
             b.linux_host_tools(s)
 
@@ -693,6 +695,17 @@ class Hermesc(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.swap()
         self.swap()
+        self.assertSwapped()
+
+    def test_isolated_node_modules(self):
+        # bun and pnpm: react-native's dependencies sit next to its real directory
+        store = os.path.join(self.tmp.name, "app/node_modules/.bun/react-native@1/node_modules")
+        rn = os.path.join(store, "react-native")
+        os.makedirs(rn)
+        shutil.move(self.npm, os.path.join(store, "hermes-compiler"))
+        os.symlink(rn, os.path.join(self.tmp.name, "app/node_modules/react-native"))
+        self.lin = os.path.join(store, "hermes-compiler/hermesc/linux64-bin/hermesc")
+        self.swap(rn_path="../node_modules/react-native")
         self.assertSwapped()
 
     def test_moved_project(self):
