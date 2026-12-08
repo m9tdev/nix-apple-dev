@@ -175,17 +175,28 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
   about 20 ms behind this machine's, since the server sets the mtime.
   `--clean` covers these. A header added to any target changes the all-headers
   header map that every target reads, so every target recompiles.
-- Release (the default) or `--configuration Debug`, arm64 device only. In
+- Release (the default) or `--configuration Debug`, for an arm64 device, or
+  for the arm64 simulator with `--platform iphonesimulator` (see below). In
   Release the JS bundle is built by the project's own bundle script phase, so
   the phone needs no dev server.
-- Pods as static libraries only: no `use_frameworks!`. Framework targets, app
-  extensions and Copy Files phases aren't supported; the build stops with an
-  error naming them instead of leaving them out.
+- Pods as static libraries only: no `use_frameworks!`. Framework targets aren't
+  supported; the build stops with an error naming them instead of leaving them
+  out. App extensions (`.appex`, such as a notification service extension) are
+  linked with `NSExtensionMain` as their entry point, and Copy Files phases
+  (Embed Foundation Extensions, ...) copy them into the app.
 - Node.js and `npx` come from the host: apple-dev doesn't include them.
 - macOS tools that pods and React Native call (`xcrun`, `xcodebuild -version`,
   `otool`, `lipo`, `ditto`, `codesign`, `ipconfig`) have small Linux stand-ins;
   `plutil` comes with the Swift toolchain. Signing happens afterwards with
-  `sign-dev.sh`.
+  `sign-dev.sh`. `xcrun --sdk X clang` gives clang that SDK's target, sysroot
+  and linker, as Xcode's clang has by default.
+- `xcodebuild build -scheme P -sdk iphoneos|iphonesimulator`, run in a Swift
+  package's directory, builds the package's dynamic library product `P` with
+  SwiftPM and lays it out as xcodebuild does (a framework in
+  `PackageFrameworks/`, the `.swiftmodule` with its interfaces, the generated
+  `P-Swift.h`). Expo's `expo-modules-jsi` pod builds its xcframework this way.
+  Only the product's own Swift target may hold Swift code, and only `-Xlinker`
+  and `-Wl,` flags of `OTHER_LDFLAGS` are passed on.
 - Hermes: a pod's macOS `hermesc` is replaced by a link to the npm
   `hermes-compiler` Linux build of the same version (the macOS binary is kept
   as `hermesc.macos`). Every build checks the versions again and redoes the
@@ -194,6 +205,22 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
   `UILaunchScreen`, and an icon set without images gives no icon, as in Xcode.
 - Old copies in `~/.local/bin` (xtool, ipsw) or `~/pymobile3-venv`, from an
   earlier run of upstream's `install-toolchain.sh`, win over the Nix packages.
+
+### Simulator builds
+
+```sh
+apple-dev-xcbuild --workspace-dir ios --platform iphonesimulator --configuration Debug
+app=ios/build/xcbuild/Build/Products/Debug-iphonesimulator/*.app
+# on an Apple silicon Mac: xcrun simctl install <UDID> $app
+```
+
+- arm64 only: the app runs in the simulator of an Apple silicon Mac, not of an
+  Intel one.
+- As Xcode does for the simulator, a target's entitlements
+  (`CODE_SIGN_ENTITLEMENTS`, with build settings expanded) go into its binary
+  (`__TEXT,__entitlements` and `__ents_der`), and the app is signed ad hoc
+  with `rcodesign`, its extensions and frameworks with it. No Apple account or
+  provisioning profile is needed.
 
 ### Debug builds and the dev server
 

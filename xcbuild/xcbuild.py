@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """apple-dev-xcbuild: build an Xcode workspace made by CocoaPods (React Native,
-Expo, One) for an iOS device on Linux, the way xcodebuild would.
+Expo, One) for an iOS device or the arm64 iOS simulator on Linux, the way
+xcodebuild would.
 
 It reads the projects with the xcodeproj gem (dump-project.rb), resolves build
 settings like Xcode (defaults < project < target xcconfig < target), and builds
@@ -11,9 +12,12 @@ each target in dependency order:
   - static libraries: llvm-ar;
   - resource bundles: copied resources + Info.plist;
   - shell script phases: /bin/sh with every build setting exported;
-  - the application: linked with clang + ld64.lld, Info.plist, asset catalog.
+  - the application and its extensions: linked with clang + ld64.lld, Info.plist,
+    asset catalog; Copy Files phases embed the extensions;
+  - for the simulator: the entitlements in the binaries, the app signed ad hoc.
 
-usage: xcbuild.py --workspace-dir ios [--configuration Release] [--target T] [--clean|--incremental]
+usage: xcbuild.py --workspace-dir ios [--configuration Release] [--platform iphonesimulator]
+                  [--target T] [--clean|--incremental]
 
 Debug builds are incremental: a step is redone only when its inputs changed. Other
 configurations (Release) rebuild every step unless --incremental is given.
