@@ -134,9 +134,11 @@ case $sub in
         shopt -s nullglob
         files=("$set_dir"/*/device.plist)
         { ((${#files[@]} == 0)) || cat "${files[@]}"; } |
-          jq -s --arg booted "$booted" --arg wrong "$wrong" --arg bc "$boot_copied" '
+          jq -s --arg booted "$booted" --arg wrong "$wrong" --arg bc "$boot_copied" \
+            --arg empty "${FAKE_EMPTY_TYPE:-}" '
           map(if $wrong != "" and .UDID == $wrong then .state = "Creating" else . end |
-            if $bc != "" and .UDID == $bc then .state = "Booted" else . end) |
+            if $bc != "" and .UDID == $bc then .state = "Booted" else . end |
+            if $empty != "" and .UDID == $empty then .deviceType = "" else . end) |
           map(select($booted == "" or .state == "Booted")) | group_by(.runtime) |
           map({key: .[0].runtime, value: map({name, udid: .UDID, state, isAvailable: true,
             deviceTypeIdentifier: .deviceType})}) | {devices: from_entries}'
@@ -154,6 +156,8 @@ case $sub in
   clone)
     need "$1"
     [[ $(state_of "$1") == Shutdown ]] || { echo "Unable to clone device in current state: $(state_of "$1")" >&2; exit 149; }
+    # A test hook: clone misbehaves and prints the source UDID, creating nothing.
+    [[ -z ${FAKE_CLONE_RETURNS_SOURCE:-} ]] || { printf '%s\n' "${1^^}"; exit 0; }
     udid=$(new_udid)
     cp -R "$set_dir/${1^^}" "$set_dir/$udid"
     set_field "$udid" UDID "$udid"
@@ -286,6 +290,12 @@ run_cmd env FAKE_WRONG="$GBO" "$SIM_LEASE" protect-migrate
 grep -q "not '" <<<"$OUT" || fail "no verify-mismatch message: $OUT"
 [[ ! -e $PROTECTED_SET/$GBO ]] || fail "a mismatched copy of $GBO was kept"
 reset_after_failure "a verify mismatch"
+# A listing with an empty field (here the device type) cannot verify anything:
+# stop, even though source and copy would list alike.
+run_cmd env FAKE_EMPTY_TYPE="$GBO" "$SIM_LEASE" protect-migrate
+[[ $RC -ne 0 ]] || fail "a migrate verified a listing with an empty field: $OUT"
+[[ ! -e $PROTECTED_SET/$GBO ]] || fail "a copy was kept though its listing had an empty field"
+reset_after_failure "an empty listing field"
 # Backing up the original fails: remove the copy, keep the original.
 : >"$TMP/notadir"
 run_cmd env SIM_LEASE_BACKUP_DIR="$TMP/notadir/sub" "$SIM_LEASE" protect-migrate
@@ -354,6 +364,14 @@ for sub in erase delete; do
   [[ $RC -eq 77 ]] || fail "by-hand '$sub' of a protected UDID not refused ($RC): $OUT"
   [[ -e $PROTECTED_SET/$GBO ]] || fail "a refused $sub still removed $GBO"
 done
+# A keyword target would include the protected sims: refused on the protected
+# set, by hand too, in any case.
+for call in "delete all" "delete unavailable" "erase all" "erase ALL" "delete UNAVAILABLE"; do
+  # shellcheck disable=SC2086 # the call's words
+  run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl --set "$PROTECTED_SET" $call
+  [[ $RC -eq 77 ]] || fail "by-hand 'simctl --set PROTECTED $call' not refused ($RC): $OUT"
+done
+[[ -e $PROTECTED_SET/$GBO && -e $PROTECTED_SET/$DUO_BASE ]] || fail "a keyword erase or delete removed a protected sim"
 # The default set: protected UDIDs are still refused, for everyone.
 run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl boot "$GBO"
 [[ $RC -eq 77 ]] || fail "default-set boot of a protected UDID not refused ($RC): $OUT"
@@ -464,6 +482,15 @@ set_state "$PROTECTED_SET" "$DUO_BASE" Booted
 run_cmd "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE"
 expect_refused "$DUO_BASE is Booted" "clone of a booted base"
 set_state "$PROTECTED_SET" "$DUO_BASE" Shutdown
+# A clone that prints its base's own UDID must not lead to removing the base.
+# The base here is not protected, so only the same-UDID check can stop it.
+SPARE=55555555-5555-4555-8555-555555555555
+add_device "$PROTECTED_SET" "$SPARE" "spare base" "$IPHONE_TYPE" "$IPHONE_RUNTIME"
+run_cmd env SIM_LEASE_PREFIX=pool-clone- FAKE_CLONE_RETURNS_SOURCE=1 "$SIM_LEASE" init --pool-size 1 --clone-from "$SPARE"
+expect_refused "source UDID $SPARE" "a clone that printed its base's UDID"
+[[ -f $PROTECTED_SET/$SPARE/data/marker ]] || fail "the base $SPARE was removed after its clone printed its UDID"
+! default_listed "$SPARE" || fail "the base $SPARE was copied into the default set"
+rm -rf "${PROTECTED_SET:?}/$SPARE"
 # Without --clone-from, init still creates a missing member.
 : >"$XCRUN_TRACE"
 "$SIM_LEASE" init --device duo >/dev/null 2>&1 || fail "init --device duo failed"
