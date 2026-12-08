@@ -1397,6 +1397,7 @@ class Build:
             # the SDK bundle has actool only in the device platform; it compiles for either
             actool = os.path.join(self.devdir, "Platforms/iPhoneOS.platform/Developer/usr/bin/actool")
             partial = os.path.join(s.get("TARGET_TEMP_DIR"), "assetcatalog_generated_info.plist")
+            os.makedirs(os.path.dirname(partial), exist_ok=True)  # a target with no sources has none yet
             cmd = [actool, "--output-format", "human-readable-text", "--notices", "--warnings",
                    "--platform", self.platform, "--minimum-deployment-target", s.get("IPHONEOS_DEPLOYMENT_TARGET"),
                    "--compress-pngs", "--output-partial-info-plist", partial]
