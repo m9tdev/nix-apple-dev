@@ -190,7 +190,25 @@ case $1 in
   *) echo "unexpected simslim $*" >&2; exit 99 ;;
 esac
 SH
-chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim"
+# A broken simctl in front of the fake, for the guard's own listing: with
+# STUB_LIST=fail a list exits 1, with STUB_LIST=garbage it prints no JSON.
+# Every other call goes to the fake.
+mkdir -p "$TMP/stub"
+cat >"$TMP/stub/xcrun" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ $arg == list ]]; then
+    case ${STUB_LIST:-} in
+      fail) echo 'stub: simctl list failed' >&2; exit 1 ;;
+      garbage) echo 'not json'; exit 0 ;;
+    esac
+    break
+  fi
+done
+exec "$FAKE_BIN/xcrun" "$@"
+SH
+chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim" "$TMP/stub/xcrun"
+export FAKE_BIN=$TMP/bin
 export IPHONE_RUNTIME DUO_RUNTIME IPHONE_TYPE DUO_TYPE
 # The fake is the "real" xcrun (as /usr/bin/xcrun); the guard goes in front
 # only where a test says so, as a profile install puts it.
@@ -411,6 +429,31 @@ by_hand --set "$PROTECTED_SET" shutdown "$GBO"
 # With the protected sims moved out, a keyword call on the default set passes.
 by_hand delete all
 [[ $RC -ne 77 ]] || fail "default-set 'delete all' refused though no protected sim is there: $OUT"
+# The guard cannot tell whether a keyword would reach a protected sim when its
+# own listing of the set fails or is not JSON: it refuses the keyword erase or
+# delete then, and lets other calls through. (No protected sim is in the
+# default set now, so only that failure can cause the refusal.)
+stubbed() {
+  local mode=$1
+  shift
+  run_cmd env -u SIM_LEASE_TOKEN STUB_LIST="$mode" PATH="$GUARD:$TMP/stub:$PATH" xcrun simctl "$@"
+}
+stubbed fail delete unavailable
+[[ $RC -eq 77 ]] || fail "'delete unavailable' let through though the set could not be listed ($RC): $OUT"
+: >"$XCRUN_TRACE"
+stubbed fail shutdown all
+[[ $RC -ne 77 ]] || fail "'shutdown all' refused because the set could not be listed: $OUT"
+grep -q '^Devices: simctl shutdown all$' "$XCRUN_TRACE" || fail "'shutdown all' did not reach simctl"
+stubbed garbage delete all
+[[ $RC -eq 77 ]] || fail "'delete all' let through though the set listing was not JSON ($RC): $OUT"
+# A keyword call on a third device set is checked against that set: one that
+# holds a protected sim is refused, though the default set holds none.
+THIRD=$TMP/CoreSimulator/ThirdDevices
+add_device "$THIRD" "$GBO" "GBO Wallet VM-test" "$IPHONE_TYPE" "$IPHONE_RUNTIME"
+by_hand --set "$THIRD" delete all
+[[ $RC -eq 77 ]] || fail "'delete all' on a third set holding a protected sim not refused ($RC): $OUT"
+[[ -e $THIRD/$GBO ]] || fail "a refused keyword delete removed $GBO from the third set"
+rm -rf "$THIRD"
 # The default set: protected UDIDs are still refused, for everyone.
 run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl boot "$GBO"
 [[ $RC -eq 77 ]] || fail "default-set boot of a protected UDID not refused ($RC): $OUT"
