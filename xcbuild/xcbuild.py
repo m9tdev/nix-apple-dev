@@ -911,10 +911,44 @@ class Build:
         aliases = self.case_aliases()
         if aliases:
             flags += ["-idirafter", aliases]
+        fdirs = [bpd]
         for p in s.words("FRAMEWORK_SEARCH_PATHS"):
             for q in expand_recursive(p):
                 flags.append("-F" + q)
+                fdirs.append(q)
+        fw = self.framework_case_aliases(fdirs)
+        if fw:
+            flags.append("-F" + fw)  # searched last
         return flags
+
+    def framework_case_aliases(self, dirs):
+        """<openssl/crypto.h> finds OpenSSL.framework on macOS (its file system ignores case).
+        A framework directory searched last, with a lowercase link to each framework in the
+        search paths whose name has capitals and that no search path has in lowercase."""
+        found, lower = {}, set()
+        for d in dirs:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for n in names:
+                if n.endswith(".framework"):
+                    lower.add(n) if n == n.lower() else found.setdefault(n.lower(), os.path.join(d, n))
+        links = {k: v for k, v in found.items() if k not in lower}
+        if not links:
+            return ""
+        out = os.path.join(self.derived, "FrameworkCaseAliases", hashlib.sha256(
+            "\n".join("%s %s" % kv for kv in sorted(links.items())).encode()).hexdigest()[:12])
+        if not os.path.isdir(out):
+            tmp = out + ".tmp%d" % os.getpid()
+            os.makedirs(tmp)
+            for k, v in links.items():
+                os.symlink(v, os.path.join(tmp, k))
+            try:
+                os.rename(tmp, out)
+            except OSError:  # another build wrote it first
+                shutil.rmtree(tmp, ignore_errors=True)
+        return out
 
     def case_aliases(self):
         """macOS finds <endian.h> as the SDK's Endian.h: its file system ignores case, Linux's

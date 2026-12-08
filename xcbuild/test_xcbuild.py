@@ -427,6 +427,20 @@ class CaseAliases(unittest.TestCase):
             self.assertEqual(flags[flags.index("-idirafter") + 1], d)
 
 
+    def test_framework_aliases(self):
+        # <openssl/crypto.h> finds OpenSSL.framework; a lowercase framework of its own wins
+        with tempfile.TemporaryDirectory() as root:
+            fw = os.path.join(root, "fw")
+            for n in ("OpenSSL.framework/Headers", "Lib.framework", "lib.framework"):
+                os.makedirs(os.path.join(fw, n))
+            b = make_build(root, {"FRAMEWORK_SEARCH_PATHS": fw}, [])
+            flags = b.search_flags(b.targets["Lib"], b.settings(b.targets["Lib"]))
+            d = flags[-1][2:]
+            self.assertEqual(flags[-1][:2], "-F")
+            self.assertEqual(os.listdir(d), ["openssl.framework"])
+            self.assertTrue(os.path.isdir(os.path.join(d, "openssl.framework", "Headers")))
+
+
 class Ipconfig(unittest.TestCase):
     """The ipconfig stand-in that gives React Native's Debug builds their dev server host."""
     tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "ipconfig")
