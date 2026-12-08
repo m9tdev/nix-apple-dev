@@ -107,35 +107,23 @@ def as_str(v):
     return "" if v is None else str(v)
 
 class Settings:
-    """Layered build settings; $(inherited) refers to the layer below (for a conditional
-    value, to the plain value of its own layer if there is one)."""
+    """Layered build settings; $(inherited) refers to the value before the line: the matching
+    lines above it in its layer, or the layer below."""
 
     def __init__(self, ctx):
         self.ctx = ctx          # condition context: sdk, arch, config
         self.vals = {}          # key -> raw (inherited already substituted)
 
     def layer(self, items):
-        """items: iterable of (key, cond, value) in file order."""
-        base = dict(self.vals)
-        new = {}
-        conds = []
-        done = set()
+        """items: iterable of (key, cond, value) in file order. One pass in that order, as
+        Xcode's build system reads a table of assignments: a line whose condition doesn't
+        match is skipped, the last matching line wins, and its $(inherited) is the value of
+        the matching lines above it (or of the layer below)."""
         for k, cond, v in items:
-            if cond:
-                conds.append((k, cond, v))
-            else:
-                new[k] = v
-        def sub(v, inh):
-            return re.sub(r'\$\(inherited\)|\$\{inherited\}', lambda _: inh, as_str(v))
-        for k, v in new.items():
-            self.vals[k] = sub(v, base.get(k, ""))
-        # Conditional values win over plain ones. As in Xcode, their $(inherited) is the value
-        # below them: the plain one of this layer if it has one (CocoaPods writes
-        # `X = $(inherited) -a` and `X[config=*Debug*] = $(inherited) -b` in one xcconfig).
-        for k, cond, v in conds:
-            if cond_ok(cond, self.ctx):
-                self.vals[k] = sub(v, self.vals.get(k, "") if k in new or k in done else base.get(k, ""))
-                done.add(k)
+            if cond and not cond_ok(cond, self.ctx):
+                continue
+            inh = self.vals.get(k, "")
+            self.vals[k] = re.sub(r'\$\(inherited\)|\$\{inherited\}', lambda _: inh, as_str(v))
 
     def layer_dict(self, d):
         items = []

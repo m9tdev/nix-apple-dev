@@ -47,6 +47,19 @@ class Settings(unittest.TestCase):
                          ["-D", "BASE", "-D", "COCOAPODS", "-Xcc", "-fmodule-map-file=a.modulemap", "-DINSPECTOR"])
         self.assertEqual(s.get("ONLY_COND"), " -x")
 
+    def test_in_order_like_xcode(self):
+        def one(lines):
+            s = x.Settings({"sdk": "iphoneos27.0", "arch": "arm64", "config": "Debug"})
+            s.layer_dict({"X": "base"})
+            s.layer(lines)
+            return s.get("X")
+        self.assertEqual(one([("X", "", "$(inherited) a"), ("X", "", "$(inherited) b")]), "base a b")
+        self.assertEqual(one([("X", "[config=Debug]", "$(inherited) d"), ("X", "", "$(inherited) a")]), "base d a")
+        self.assertEqual(one([("X", "[config=Debug]", "d"), ("X", "", "a")]), "a")
+        self.assertEqual(one([("X", "", "a"), ("X", "[config=Debug]", "$(inherited) d")]), "a d")
+        self.assertEqual(one([("X", "", "a"), ("X", "[config=Release]", "$(inherited) r")]), "a")
+        self.assertEqual(one([("X", "[config=Release]", "r")]), "base")
+
     def test_expansion_and_modifiers(self):
         s = x.Settings({})
         s.layer_dict({"PRODUCT_NAME": "My App-1", "ROOT": "/r", "P": "${ROOT}/$(PRODUCT_NAME:rfc1034identifier)",
