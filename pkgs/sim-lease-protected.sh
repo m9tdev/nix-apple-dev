@@ -4,10 +4,11 @@
 # on them as pool sims: only protect-migrate and protect-undo move them between
 # device sets, and init --clone-from clones one inside the protected set. The
 # guard refuses every call that names one, whatever the lease state, except a
-# call on the protected set (--set) from outside any lease: that is how people
-# use them by hand. It refuses the protected set to every leased command. This
-# list is additive: an environment variable can protect more UDIDs, but cannot
-# remove a built-in protection.
+# call on the protected set (--set) from outside any lease that does not erase
+# or delete one: that is how people use them by hand. It refuses every change
+# to the protected set from a leased command. This list is additive: an
+# environment variable can protect more UDIDs, but cannot remove a built-in
+# protection.
 PROTECTED_UDIDS=(
   "EDD04C40-B5A6-4135-A2BB-19444D4E00B4" # GBO Wallet VM-test
   "E1C0D127-94F5-4FF6-B9D8-400507B67947" # iPhone Duo base sim (not a pool member)
@@ -50,10 +51,21 @@ normalize_path() {
   printf '%s\n' "$p"
 }
 
-# is_protected_set PATH: PATH points at the protected device set.
+# is_protected_set PATH: PATH points at the protected device set: the same
+# directory (inode), which also catches a case variant on a case-insensitive
+# filesystem, or the same normalized path, for a set that does not exist yet.
 is_protected_set() {
-  [[ -n ${1:-} ]] || return 1
-  [[ $(normalize_path "$1") == "$(normalize_path "$PROTECTED_SET")" ]]
+  local p=${1:-}
+  [[ -n $p ]] || return 1
+  # shellcheck disable=SC2088 # a literal ~, as a caller may pass it quoted
+  case $p in
+    '~') p=$HOME ;;
+    '~/'*) p=$HOME/${p#'~/'} ;;
+  esac
+  if [[ -e $p && -e $PROTECTED_SET && $p -ef $PROTECTED_SET ]]; then
+    return 0
+  fi
+  [[ $(normalize_path "$p") == "$(normalize_path "$PROTECTED_SET")" ]]
 }
 
 is_protected_udid() {

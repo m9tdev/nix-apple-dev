@@ -203,6 +203,21 @@ ensure_device_set() {
 PLIST
 }
 
+# copy_device_folder SRC DST: DST becomes a full copy of device folder SRC.
+# On macOS a simulator folder carries extended attributes, ACLs and file
+# flags, which GNU cp -pR drops: use ditto (or Apple's cp -c, which also clones
+# blocks on APFS). Elsewhere (the tests run on Linux, on plain folders) cp -a.
+copy_device_folder() {
+  local src=$1 dst=$2
+  if [[ ${OSTYPE:-} == darwin* && -x /usr/bin/ditto ]]; then
+    /usr/bin/ditto "$src" "$dst"
+  elif [[ ${OSTYPE:-} == darwin* ]]; then
+    /bin/cp -c -pR "$src" "$dst"
+  else
+    cp -a "$src" "$dst"
+  fi
+}
+
 # copy_device_verified FROM_DIR TO_SET UDID: copy a device folder into TO_SET
 # (under a temporary name, renamed when complete) and check that TO_SET lists
 # UDID with the same name, runtime, device type and state as FROM_SET did.
@@ -213,13 +228,12 @@ copy_device_verified() {
   name=${from_dir##*/}
   [[ ! -e $to_set/$name ]] || die "$to_set/$name already exists; refusing to overwrite it"
   rm -rf "${to_set:?}/.$name.partial"
-  if ! cp -pR "$from_dir" "$to_set/.$name.partial"; then
+  if ! copy_device_folder "$from_dir" "$to_set/.$name.partial"; then
     rm -rf "${to_set:?}/.$name.partial"
     die "cannot copy $from_dir to $to_set (disk full?); removed the partial copy, the original is untouched"
   fi
   mv "$to_set/.$name.partial" "$to_set/$name"
-  actual=$(device_signature "$to_set" "$udid")
-  if [[ $actual != "$expected" ]]; then
+  if ! actual=$(device_signature "$to_set" "$udid") || [[ $actual != "$expected" ]]; then
     rm -rf "${to_set:?}/$name"
     log "error: the copy of $udid in $to_set lists as '${actual:-nothing}', not '$expected'; removed the copy, the original is untouched"
     return 1
@@ -248,13 +262,18 @@ clone_from_protected() {
   udid=$(xcrun simctl --set "$PROTECTED_SET" clone "$source" "$name") || die "cannot clone $source in the protected set"
   udid=${udid//[[:space:]]/}
   [[ $udid =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || die "simctl clone printed '$udid', not a UDID"
+  # Everything below removes the clone; it must never be the base itself.
+  [[ ${udid^^} != "${source^^}" ]] || die "simctl clone printed the source UDID $source; touching nothing"
+  ! is_protected_udid "$udid" || die "simctl clone printed $udid, a protected UDID; touching nothing"
   dir=$(set_device_dir "$PROTECTED_SET" "$udid") || die "the clone $udid has no folder in $PROTECTED_SET"
-  expected=$(device_signature "$PROTECTED_SET" "$udid")
+  expected=$(device_signature "$PROTECTED_SET" "$udid") || die "the protected set does not list the clone $udid"
   if ! copy_device_verified "$dir" "$DEFAULT_SET" "$udid" "$expected"; then
-    rm -rf "$dir"
+    xcrun simctl --set "$PROTECTED_SET" delete "$udid" || log "warning: cannot delete the clone $udid from the protected set"
     die "cannot move the clone of $source into the default set"
   fi
-  rm -rf "$dir"
+  # The clone is an ordinary sim, so simctl removes it from its set (and its index).
+  xcrun simctl --set "$PROTECTED_SET" delete "$udid" ||
+    die "moved the clone $udid into the default set, but cannot delete it from the protected set; delete it there by hand"
   log "built $name ($udid) as a clone of $source from the protected set"
   printf '%s\n' "$udid"
 }
@@ -312,21 +331,26 @@ cmd_protect() {
   ensure_device_set "$to"
   for udid in "${moves[@]}"; do
     dir=$(set_device_dir "$from" "$udid")
-    expected=$(device_signature "$from" "$udid")
+    expected=$(device_signature "$from" "$udid") || die "$from_name no longer lists $udid; nothing was removed"
     log "copying $udid to $to_name"
     copy_device_verified "$dir" "$to" "$udid" "$expected" ||
       die "stopped before removing anything from $from_name; earlier copies in $to_name are complete and verified"
   done
   for udid in "${moves[@]}"; do
     dir=$(set_device_dir "$from" "$udid")
-    # Someone may have booted it while it was being copied.
+    if ! backup=$(backup_device "$dir"); then
+      rm -rf "${to:?}/${dir##*/}"
+      die "cannot back up $udid to $BACKUP_DIR; removed its copy from $to_name, the original is untouched"
+    fi
+    log "backup of $udid: $backup"
+    # Someone may have booted it while it was being copied or backed up.
     state=$(set_device_field "$from" "$udid" state)
     if [[ $state != Shutdown ]]; then
       rm -rf "${to:?}/${dir##*/}"
-      die "$udid is $state in $from_name now; removed its copy from $to_name. Shut it down and rerun"
+      die "$udid is $state in $from_name now; removed its copy from $to_name, the original is untouched (backup: $backup). Shut it down and rerun"
     fi
-    backup=$(backup_device "$dir")
-    log "backup of $udid: $backup"
+    # The folder itself, not simctl delete: the guard refuses deleting a
+    # protected UDID, and the copy and backup are already in place.
     rm -rf "$dir"
     if set_lists "$from" "$udid"; then
       log "warning: $from_name still lists $udid after its folder was removed"
@@ -336,11 +360,12 @@ cmd_protect() {
 }
 
 # device_signature SET UDID: name|runtime|deviceType|state as SET lists it.
+# Fails if SET does not list UDID or a field is empty.
 device_signature() {
   local field out=() value
   for field in name runtime deviceType state; do
     value=$(set_device_field "$1" "$2" "$field")
-    [[ -n $value ]] || return 0
+    [[ -n $value ]] || return 1
     out+=("$value")
   done
   local IFS='|'
@@ -348,11 +373,15 @@ device_signature() {
 }
 
 # backup_device DIR: a tarball of device folder DIR in BACKUP_DIR; prints it.
+# Fails, leaving no partial tarball, if it cannot write one.
 backup_device() {
   local dir=$1 file
-  mkdir -p "$BACKUP_DIR"
+  mkdir -p "$BACKUP_DIR" 2>/dev/null || return 1
   file=$BACKUP_DIR/${dir##*/}-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz
-  tar -czf "$file" -C "${dir%/*}" "${dir##*/}" || die "cannot back up $dir"
+  if ! tar -czf "$file" -C "${dir%/*}" "${dir##*/}"; then
+    rm -f "$file"
+    return 1
+  fi
   printf '%s\n' "$file"
 }
 

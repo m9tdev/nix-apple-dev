@@ -143,18 +143,19 @@ refuse_ambiguous() {
 refuse_protected() {
   local command=$1 target=$2
   record_refusal - "$command"
-  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call on the default device set may name it, inside or outside a lease."
-  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports. Protected simulators are used by hand, outside any lease, with 'xcrun simctl --set $PROTECTED_SET ...'."
+  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call may name it on the default device set, and none may erase or delete it anywhere, inside or outside a lease."
+  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports. Protected simulators are used by hand, outside any lease, in their own device set (see the sim-lease documentation)."
   exit 77
 }
 
 # refuse_protected_set SUBCOMMAND: a leased command (one with a lease token)
-# named the protected device set. Its sims belong to no lease, and nothing run
-# inside a lease may reach them, whatever the target.
+# tried to change something in the protected device set. Its sims belong to
+# no lease, and nothing run inside a lease may change them, whatever the
+# target; a read-only listing is let through (sim-lease counts the set).
 refuse_protected_set() {
   local subcommand=$1
-  record_refusal "${SIM_LEASE_TOKEN:-}" "simctl --set $PROTECTED_SET $subcommand (protected device set)"
-  guard_log "refusing 'simctl --set ... $subcommand': $PROTECTED_SET is the protected device set, and a command inside a sim-lease lease must not use it."
+  record_refusal "${SIM_LEASE_TOKEN:-}" "simctl --set (protected device set) $subcommand"
+  guard_log "refusing 'simctl --set ... $subcommand': that is the protected device set, and a command inside a sim-lease lease must not change it."
   guard_log "inside 'sim-lease run', use the leased pool simulator through SIM_UDID; protected simulators are used by hand, outside any lease."
   exit 77
 }
@@ -430,15 +431,16 @@ argent_allowed() {
 # check_simctl ARG...: the arguments after `simctl`.
 check_simctl() {
   local -a args=("$@") targets=()
-  local i=0 subcommand='' arg index all_targets=0 set_path='' protected_set=0
+  local i=0 subcommand='' arg index all_targets=0 protected_set=0
+  local -a set_paths=()
   while ((i < ${#args[@]})); do
     case ${args[i]} in
       --set)
-        set_path=${args[i + 1]:-}
+        set_paths+=("${args[i + 1]:-}")
         i=$((i + 2))
         ;;
       --set=*)
-        set_path=${args[i]#--set=}
+        set_paths+=("${args[i]#--set=}")
         i=$((i + 1))
         ;;
       --profiles) i=$((i + 2)) ;;
@@ -450,10 +452,18 @@ check_simctl() {
         ;;
     esac
   done
-  if is_protected_set "$set_path"; then
-    protected_set=1
-    # Any use from inside a lease, a list included, whatever the lease state.
-    [[ -z ${SIM_LEASE_TOKEN:-} ]] || refuse_protected_set "${subcommand:-(none)}"
+  # Every --set counts, not only the one simctl would use.
+  for arg in "${set_paths[@]}"; do
+    if is_protected_set "$arg"; then
+      protected_set=1
+    fi
+  done
+  # Inside a lease, nothing but a read-only listing of the protected set.
+  if ((protected_set)) && [[ -n ${SIM_LEASE_TOKEN:-} ]]; then
+    case $subcommand in
+      '' | list | help) ;;
+      *) refuse_protected_set "$subcommand" ;;
+    esac
   fi
   case $subcommand in
     '' | list | help | create | runtime) return 0 ;;
@@ -475,16 +485,15 @@ check_simctl() {
     fi
   done
   ((${#targets[@]} > 0)) || return 0
-  # Protected sims first: refused whether or not any lease is live, except on
-  # the protected set itself, which only a caller outside any lease gets to
-  # (above): that is how people use them by hand.
-  if ((!protected_set)); then
-    for arg in "${targets[@]}"; do
-      if is_protected_target "$arg"; then
-        refuse_protected "simctl $subcommand $arg" "$arg"
-      fi
-    done
-  fi
+  # Protected sims first, whether or not any lease is live. On the protected
+  # set (reached from outside a lease, above) people use them by hand, so
+  # only erase and delete stay refused there: none is wiped by mistake.
+  for arg in "${targets[@]}"; do
+    is_protected_target "$arg" || continue
+    if ((!protected_set)) || [[ $subcommand == erase || $subcommand == delete ]]; then
+      refuse_protected "simctl $subcommand $arg" "$arg"
+    fi
+  done
   load_leases || return 0
 
   for arg in "${targets[@]}"; do
