@@ -319,6 +319,10 @@ skipping themselves. They do **not** see:
   simulators are not, once they are in
   [the protected device set](#the-protected-device-set): such a call sees only
   the default set unless it names the protected one with `--set`;
+- a leased command that unsets `SIM_LEASE_TOKEN`: the shims, and the refusal
+  of `protect-migrate`, `protect-undo` and `init --clone-from` inside a lease,
+  know a lease only by that variable, so `env -u SIM_LEASE_TOKEN sim-lease
+  protect-undo` run from a lease's command is not refused;
 - an `xcodebuild` run that picks a simulator on its own (no `-destination`, or
   one without `id=` or `name=`, such as `platform=iOS Simulator,OS=latest`);
 - tools that talk to CoreSimulator directly rather than through `simctl`, such
@@ -429,6 +433,9 @@ An original is never removed until its copy is listed where it belongs, and,
 for a move, holds the same files. `protect-migrate`, `protect-undo` and
 `init --clone-from` refuse to run inside a lease (with `SIM_LEASE_TOKEN` set),
 as they end in `sim-lease`'s own deletes of protected UDIDs past the guard.
+Like the guard, this keys on `SIM_LEASE_TOKEN`; a command that unsets it is
+not recognized as leased (see
+[Guard against use outside a lease](#guard-against-use-outside-a-lease)).
 
 #### Rehearse with a throwaway simulator first (required)
 
@@ -501,10 +508,15 @@ xcrun simctl --set "$R/ProtectedDevices" list devices | grep -c "$A"   # 0
 
 unset SIM_LEASE_DEFAULT_SET SIM_LEASE_PROTECTED_SET SIM_LEASE_BACKUP_DIR SIM_LEASE_PROTECTED_UDIDS
 xcrun simctl --set "$R/Back" delete "$A"
-# The real protected sims are where they were, before anything is removed:
+# Remove $R only while the real protected sims are where they were ($B stays;
+# remove it by hand later):
 xcrun simctl list devices | grep -E 'EDD04C40|E1C0D127'                # both (Shutdown)
-test ! -e ~/Library/Developer/CoreSimulator/ProtectedDevices && echo 'no protected set yet'
-rm -rf "$R"                                                            # $B stays; remove it by hand later
+if [[ $(xcrun simctl list devices | grep -cE 'EDD04C40|E1C0D127') == 2 &&
+  ! -e ~/Library/Developer/CoreSimulator/ProtectedDevices ]]; then
+  rm -rf "$R"
+else
+  echo "STOP: a real protected sim is not where it was; keep $R and $B and check by hand"
+fi
 ```
 
 The rehearsal passes only if all of these hold:
