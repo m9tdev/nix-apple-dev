@@ -329,6 +329,15 @@ class CopyFiles(unittest.TestCase):
                 with mock.patch.object(x, "log"):
                     b.copy_files(app, s, dict(ph, files=[{"built_product": "None.appex"}]), wrap)
 
+    def test_icon_composer_icon_to_actool(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_build(root, {}, [])
+            os.makedirs(os.path.join(root, "src", "app.icon"))
+            b.assets, b.storyboards = [], []
+            b.copy_resource(b.targets["Lib"], None, os.path.join(root, "src", "app.icon"), os.path.join(root, "out"))
+            self.assertEqual(b.assets, [os.path.join(root, "src", "app.icon")])
+            self.assertFalse(os.path.exists(os.path.join(root, "out", "app.icon")))
+
     def test_extension_settings(self):
         with tempfile.TemporaryDirectory() as root:
             b = make_build(root, {}, [])

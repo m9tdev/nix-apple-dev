@@ -1267,7 +1267,7 @@ class Build:
 
     def copy_resource(self, t, s, p, dest):
         os.makedirs(dest, exist_ok=True)
-        if p.endswith(".xcassets"):
+        if p.endswith((".xcassets", ".icon")):  # an Icon Composer icon goes to actool too, as in Xcode
             self.assets.append(p)
         elif p.endswith(".storyboard"):
             self.storyboards.append(p)
