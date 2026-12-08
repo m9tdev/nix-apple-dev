@@ -42,4 +42,24 @@ if not path:
     sys.exit("xcrun: error: unable to find utility \"%s\"" % tool)
 if find:
     print(path); sys.exit(0)
-os.execv(path, [path] + a[1:])
+args = a[1:]
+name = next((v for k, v in PLAT.items() if sdk.startswith(k)), "iPhoneOS")
+sdkp = os.path.join(DEV, "Platforms", name + ".platform", "Developer/SDKs", name + ".sdk")
+os.environ["SDKROOT"] = sdkp  # as xcrun does
+if tool in ("clang", "clang++", "cc", "c++", "gcc", "g++"):
+    # Xcode's clang targets the SDK's platform by default; this one targets Linux. Give it
+    # the target and the SDK unless the command names them, and, for a link, the SDK
+    # bundle's ld64.lld (the toolchain's own lld refuses iOS).
+    triple = {"iPhoneOS": "arm64-apple-ios", "iPhoneSimulator": "arm64-apple-ios-simulator",
+              "MacOSX": "arm64-apple-macosx"}[name]
+    extra = []
+    if not any(x in ("-target", "--target", "-arch") or x.startswith("--target=") for x in args):
+        extra += ["-target", triple]
+    if "-isysroot" not in args and not any(x.startswith("--sysroot") for x in args):
+        extra += ["-isysroot", sdkp]
+    if not any(x in ("-c", "-E", "-S", "-M", "-MM", "-fsyntax-only") for x in args):
+        ld = os.path.join(os.path.dirname(DEV), "toolset/bin/ld64.lld")
+        if os.access(ld, os.X_OK):
+            extra += ["-fuse-ld=lld", "--ld-path=" + ld]
+    args = extra + args
+os.execv(path, [path] + args)

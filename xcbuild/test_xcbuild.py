@@ -1,5 +1,5 @@
 """Unit tests for xcbuild.py: build settings like Xcode, header maps clang can read."""
-import ipaddress, json, os, shutil, signal, struct, subprocess, sys, tempfile, time, types, unittest
+import ipaddress, json, os, plistlib, shutil, signal, struct, subprocess, sys, tempfile, time, types, unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xcbuild as x
@@ -211,18 +211,147 @@ class Supported(unittest.TestCase):
                          "phases": [{"isa": "PBXCopyFilesBuildPhase", "files": []}]}])
         b.check_supported(["Pod", "App"])
 
-    def test_frameworks_extensions_copy_files(self):
-        b = self.build([{"name": "Pod", "type": "com.apple.product-type.framework", "phases": []},
-                        {"name": "Ext", "type": "com.apple.product-type.app-extension", "phases": []},
+    def test_extensions_and_copy_files(self):
+        b = self.build([{"name": "Ext", "type": "com.apple.product-type.app-extension", "phases": []},
                         {"name": "App", "type": "com.apple.product-type.application",
                          "phases": [{"isa": "PBXCopyFilesBuildPhase", "name": "Embed", "files": [{"path": "x"}]}]}])
+        b.check_supported(["Ext", "App"])
+
+    def test_frameworks(self):
+        b = self.build([{"name": "Pod", "type": "com.apple.product-type.framework", "phases": []},
+                        {"name": "App", "type": "com.apple.product-type.application",
+                         "phases": [{"isa": "PBXRezBuildPhase", "name": "Rez", "files": [{"path": "x"}]}]}])
         with self.assertRaises(SystemExit) as e:
-            b.check_supported(["Pod", "Ext", "App"])
+            b.check_supported(["Pod", "App"])
         msg = str(e.exception)
-        for part in ("Pod: product type com.apple.product-type.framework",
-                     "Ext: product type com.apple.product-type.app-extension",
-                     "App: PBXCopyFilesBuildPhase Embed"):
+        for part in ("Pod: product type com.apple.product-type.framework", "App: PBXRezBuildPhase Rez"):
             self.assertIn(part, msg)
+
+
+class Simulator(unittest.TestCase):
+    """--platform iphonesimulator: Xcode's settings for the simulator SDK, entitlements in the binary."""
+
+    def test_settings(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_build(root, {"OTHER_CFLAGS[sdk=iphonesimulator*]": "-DSIM", "IPHONEOS_DEPLOYMENT_TARGET": "16.4"},
+                           [], platform="iphonesimulator")
+            s = b.settings(b.targets["Lib"])
+            self.assertEqual((s.get("PLATFORM_NAME"), s.get("EFFECTIVE_PLATFORM_NAME")), ("iphonesimulator", "-iphonesimulator"))
+            self.assertTrue(s.get("BUILT_PRODUCTS_DIR").endswith("/Debug-iphonesimulator"))
+            self.assertTrue(s.get("SDK_NAME").startswith("iphonesimulator"))
+            self.assertEqual(s.get("OTHER_CFLAGS"), "-DSIM")
+            self.assertEqual(b.triple(s), "arm64-apple-ios16.4-simulator")
+            self.assertEqual(s.get("PLATFORM_DIR"), os.path.join(b.devdir, "Platforms/iPhoneSimulator.platform"))
+            d = make_build(root, {"IPHONEOS_DEPLOYMENT_TARGET": "16.4"}, [])
+            self.assertEqual(d.triple(d.settings(d.targets["Lib"])), "arm64-apple-ios16.4")
+
+    def test_entitlements(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "src"))
+            with open(os.path.join(root, "src", "App.entitlements"), "wb") as f:
+                plistlib.dump({"com.apple.security.application-groups": ["group.$(PRODUCT_NAME)"]}, f)
+            settings = {"CODE_SIGN_ENTITLEMENTS": "App.entitlements"}
+            b = make_build(root, settings, [], platform="iphonesimulator")
+            p = b.simulator_entitlements(b.settings(b.targets["Lib"]))
+            self.assertEqual(plistlib.loads(read(p)), {"com.apple.security.application-groups": ["group.Lib"]})
+            self.assertEqual(read(p + ".der"), x.entitlements_der({"com.apple.security.application-groups": ["group.Lib"]}))
+            d = make_build(root, settings, [])
+            self.assertIsNone(d.simulator_entitlements(d.settings(d.targets["Lib"])))
+
+    def test_entitlements_der(self):
+        # [APPLICATION 16] {INTEGER 1, [CONTEXT 16] {SEQUENCE {UTF8String key, value}...}}
+        self.assertEqual(x.entitlements_der({"a": True}).hex(), "700d020101b00830060c01610101ff")
+        # keys sorted; an array is a SEQUENCE; integers in the fewest two's-complement bytes
+        self.assertEqual(x.entitlements_der({"b": ["x"], "a": 300}).hex(),
+                         "7018020101b013" "30070c01610202012c" "30080c016230030c0178")
+        self.assertEqual(x.entitlements_der({"n": -1, "f": False}).hex(),
+                         "7015020101b010" "30060c0166010100" "30060c016e0201ff")
+
+
+class CopyFiles(unittest.TestCase):
+    """Copy Files phases: an extension into the app's PlugIns, files into the products directory."""
+
+    def test_embed_extension(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_build(root, {}, [])
+            proj = b.targets["Lib"]["project"]
+            app = {"name": "App", "type": "com.apple.product-type.application", "project": proj, "deps": [],
+                   "headers": [], "config": {"settings": {}}, "phases": []}
+            b.targets["App"] = app
+            s = b.settings(app)
+            bpd = s.get("BUILT_PRODUCTS_DIR")
+            ext = os.path.join(bpd, "Ext.appex")
+            os.makedirs(os.path.join(ext, "Headers"))
+            write(os.path.join(ext, "Ext"), "exe")
+            write(os.path.join(ext, "Headers", "x.h"), "")
+            os.makedirs(os.path.join(root, "src"), exist_ok=True)
+            write(os.path.join(root, "src", "notes.txt"), "n")
+            wrap = os.path.join(bpd, s.get("WRAPPER_NAME"))
+            ph = {"isa": "PBXCopyFilesBuildPhase", "name": "Embed Foundation Extensions", "dst_subfolder": 13,
+                  "dst_path": "", "files": [{"built_product": "Ext.appex", "path": None,
+                                             "settings": {"ATTRIBUTES": ["RemoveHeadersOnCopy"]}}]}
+            with mock.patch.object(x, "log"):
+                b.copy_files(app, s, ph, wrap)
+                b.copy_files(app, s, ph, wrap)  # again: replaces the copy
+                b.copy_files(app, s, {"isa": "PBXCopyFilesBuildPhase", "dst_subfolder": 16, "dst_path": "extra",
+                                      "files": [{"path": os.path.join(root, "src", "notes.txt")}]}, wrap)
+            self.assertEqual(s.get("PRODUCT_BUNDLE_PACKAGE_TYPE"), "APPL")
+            self.assertEqual(read(os.path.join(wrap, "PlugIns", "Ext.appex", "Ext")), b"exe")
+            self.assertFalse(os.path.exists(os.path.join(wrap, "PlugIns", "Ext.appex", "Headers")))
+            self.assertEqual(read(os.path.join(bpd, "extra", "notes.txt")), b"n")
+            with self.assertRaises(SystemExit):  # a missing product stops the build
+                with mock.patch.object(x, "log"):
+                    b.copy_files(app, s, dict(ph, files=[{"built_product": "None.appex"}]), wrap)
+
+    def test_extension_settings(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_build(root, {}, [])
+            t = dict(b.targets["Lib"], name="Ext", type="com.apple.product-type.app-extension")
+            s = b.settings(t)
+            self.assertEqual((s.get("WRAPPER_NAME"), s.get("PRODUCT_BUNDLE_PACKAGE_TYPE")), ("Ext.appex", "XPC!"))
+
+
+class Xcrun(unittest.TestCase):
+    """xcrun --sdk X clang: the SDK's target and sysroot unless the command gives them."""
+
+    def run_clang(self, *args):
+        with tempfile.TemporaryDirectory() as d:
+            dev = os.path.join(d, "Developer")
+            os.makedirs(os.path.join(dev, "usr/bin"))
+            fake = os.path.join(dev, "usr/bin/clang")
+            write(fake, "#!" + sys.executable + "\nimport sys\nprint(' '.join(sys.argv[1:]))\n")
+            os.chmod(fake, 0o755)
+            env = dict(os.environ, DEVELOPER_DIR=dev)
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcrun")] + list(args), env=env,
+                               capture_output=True, text=True)
+            return r.stdout.replace(dev, "DEV").split()
+
+    def test_target_and_sysroot(self):
+        out = self.run_clang("--sdk", "iphonesimulator", "clang", "-c", "a.c")
+        self.assertEqual(out[:4], ["-target", "arm64-apple-ios-simulator", "-isysroot",
+                                   "DEV/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk"])
+        self.assertNotIn("-fuse-ld=lld", out)  # no link
+        out = self.run_clang("--sdk", "macosx", "clang", "-target", "x86_64-apple-macosx", "-dynamiclib", "a.c")
+        self.assertEqual(out.count("-target"), 1)
+        self.assertIn("x86_64-apple-macosx", out)
+
+
+class XcodebuildPackage(unittest.TestCase):
+    """xcodebuild build -scheme P: only in a Swift package's directory, only its dynamic library."""
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcodebuild"), "build", "-scheme", "P",
+                                "-sdk", "iphonesimulator"], cwd=d, capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("no Package.swift", r.stderr)
+            write(os.path.join(d, "Package.swift"), "")
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcodebuild"), "build", "-scheme", "P",
+                                "-sdk", "watchos"], cwd=d, capture_output=True, text=True)
+            self.assertIn("unsupported -sdk", r.stderr)
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcodebuild"), "build", "-workspace", "W",
+                                "-scheme", "P"], cwd=d, capture_output=True, text=True)
+            self.assertIn("apple-dev-xcbuild", r.stderr)
 
 
 class Ipconfig(unittest.TestCase):
@@ -586,7 +715,7 @@ class Hermesc(unittest.TestCase):
         self.assertSwapped()
 
 
-def make_build(root, settings, sources, phases=(), clean=False):
+def make_build(root, settings, sources, phases=(), clean=False, platform="iphoneos"):
     """A Build of one static library target, Lib, in root (src/, build/), as main() makes
     one from a workspace, without the project reader or the iOS SDK."""
     src = os.path.join(root, "src")
@@ -594,7 +723,9 @@ def make_build(root, settings, sources, phases=(), clean=False):
     b.a = types.SimpleNamespace(clean=clean, bundle_id=None)
     b.config, b.clean = "Debug", clean
     b.devdir = os.path.join(root, "Developer")
-    b.sdkroot = os.path.join(b.devdir, "SDKs", "iPhoneOS27.0.sdk")
+    b.platform = platform
+    b.platform_dir = os.path.join(b.devdir, "Platforms/%s.platform" % x.PLATFORMS[platform])
+    b.sdkroot = os.path.join(b.devdir, "SDKs", "%s27.0.sdk" % x.PLATFORMS[platform])
     os.makedirs(b.sdkroot, exist_ok=True)
     b.toolchain = os.path.join(b.devdir, "Toolchains/XcodeDefault.xctoolchain")
     b.toolchain_include = os.path.join(b.toolchain, "usr/include")

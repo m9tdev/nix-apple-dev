@@ -65,6 +65,7 @@ proj.targets.each do |t|
       if ph.is_a?(Xcodeproj::Project::Object::PBXCopyFilesBuildPhase)
         p['dst_subfolder'] = ph.dst_subfolder_spec
         p['dst_path'] = ph.dst_path
+        p['deployment_only'] = ph.run_only_for_deployment_postprocessing
       end
     end
     e['phases'] << p
