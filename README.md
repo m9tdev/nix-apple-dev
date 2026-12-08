@@ -189,7 +189,8 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
   `otool`, `lipo`, `ditto`, `codesign`, `ipconfig`) have small Linux stand-ins;
   `plutil` comes with the Swift toolchain. Signing happens afterwards with
   `sign-dev.sh`. `xcrun --sdk X clang` gives clang that SDK's target, sysroot
-  and linker, as Xcode's clang has by default.
+  and linker, as Xcode's clang has by default; without `--sdk` the SDK is
+  `$SDKROOT` (in a script phase, the build's), else `iphoneos`.
 - `xcodebuild build -scheme P -sdk iphoneos|iphonesimulator`, run in a Swift
   package's directory, builds the package's dynamic library product `P` with
   SwiftPM and lays it out as xcodebuild does (a framework in
