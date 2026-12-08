@@ -1074,7 +1074,7 @@ class Build:
         bh = s.get("SWIFT_OBJC_BRIDGING_HEADER")
         if bh:
             f += ["-import-objc-header", bh if os.path.isabs(bh) else os.path.join(s.get("SRCROOT"), bh)]
-        f += s.words("OTHER_SWIFT_FLAGS")
+        f += linux_macro_plugins(s.words("OTHER_SWIFT_FLAGS"))
         return f
 
     def compile_swift(self, t, s, files, objdir):
@@ -1526,6 +1526,59 @@ def entitlements_der(v, root=True):
     if isinstance(v, dict):
         return der(0xb0, b"".join(der(0x30, der(0x0c, k.encode()) + entitlements_der(v[k], False)) for k in sorted(v)))
     raise SystemExit("xcbuild: entitlement value of type %s is not supported" % type(v).__name__)
+
+MACHO_MAGICS = (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")
+_plugins = {}
+
+def linux_macro_plugins(flags):
+    """Swift macro plugins that a pod names by path (-load-plugin-executable PATH#MODULE) are
+    often macOS binaries in an npm package that ships the other platforms' builds as
+    optional dependencies, one package per platform (expo-modules-macros ->
+    @expo/modules-macros-linux-x64). Use that package's Linux binary of the same name."""
+    out = list(flags)
+    for i, v in enumerate(out[:-1]):
+        if v != "-load-plugin-executable":
+            continue
+        path, sep, mod = out[i + 1].partition("#")
+        if path not in _plugins:
+            _plugins[path] = find_linux_plugin(path)
+        if _plugins[path]:
+            out[i + 1] = _plugins[path] + sep + mod
+    return out
+
+def find_linux_plugin(path):
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) not in MACHO_MAGICS:
+                return None
+    except OSError:
+        return None
+    # the npm package that holds the binary, and its packages for other platforms
+    pkg = os.path.dirname(os.path.abspath(path))
+    while not os.path.exists(os.path.join(pkg, "package.json")):
+        up = os.path.dirname(pkg)
+        if up == pkg:
+            return None
+        pkg = up
+    with open(os.path.join(pkg, "package.json")) as f:
+        opt = json.load(f).get("optionalDependencies") or {}
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
+    for name in sorted(n for n in opt if n.endswith("-linux-" + arch)):
+        d = os.path.realpath(pkg)
+        while True:  # Node's lookup: node_modules/NAME in each directory up from the package
+            for c in (os.path.join(d, "node_modules", name),
+                      os.path.join(d, name) if os.path.basename(d) == "node_modules" else None):
+                exe = c and os.path.join(c, os.path.basename(path))
+                if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+                    with open(exe, "rb") as f:
+                        if f.read(4) == b"\x7fELF":
+                            log("  macro plugin: %s for %s" % (exe, path))
+                            return exe
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+    return None
 
 def find_hermes_compiler(ws, rn_path):
     """npm's hermes-compiler, as Node would resolve it from react-native: in the project's

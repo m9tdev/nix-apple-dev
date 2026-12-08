@@ -368,6 +368,36 @@ class XcodebuildPackage(unittest.TestCase):
             self.assertIn("apple-dev-xcbuild", r.stderr)
 
 
+class MacroPlugins(unittest.TestCase):
+    """-load-plugin-executable of a macOS binary: the Linux one from the package's platform packages."""
+
+    def test_npm_platform_package(self):
+        with tempfile.TemporaryDirectory() as d:
+            arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
+            store = os.path.join(d, "node_modules/.bun/macros@1/node_modules")
+            pkg = os.path.join(store, "macros")
+            os.makedirs(os.path.join(pkg, "apple"))
+            write(os.path.join(pkg, "package.json"), json.dumps(
+                {"name": "macros", "optionalDependencies": {"@x/macros-linux-" + arch: "1", "@x/macros-win32-x64": "1"}}))
+            mac = os.path.join(pkg, "apple", "Macros")
+            write(mac, b"\xcf\xfa\xed\xfe" + b"\0" * 60)
+            lin_dir = os.path.join(d, "node_modules/.bun/@x+macros-linux-%s@1/node_modules/@x/macros-linux-%s" % (arch, arch))
+            os.makedirs(lin_dir)
+            lin = os.path.join(lin_dir, "Macros")
+            write(lin, b"\x7fELF" + b"\0" * 60)
+            os.chmod(lin, 0o755)
+            os.makedirs(os.path.join(store, "@x"))
+            os.symlink(lin_dir, os.path.join(store, "@x", "macros-linux-" + arch))
+            x._plugins.clear()
+            with mock.patch.object(x, "log"):
+                out = x.linux_macro_plugins(["-DX", "-load-plugin-executable", mac + "#Macros"])
+            self.assertEqual(out, ["-DX", "-load-plugin-executable",
+                                   os.path.join(store, "@x", "macros-linux-" + arch, "Macros") + "#Macros"])
+            # a plugin that is no macOS binary stays as it is
+            self.assertEqual(x.linux_macro_plugins(["-load-plugin-executable", lin + "#M"]),
+                             ["-load-plugin-executable", lin + "#M"])
+
+
 class Ipconfig(unittest.TestCase):
     """The ipconfig stand-in that gives React Native's Debug builds their dev server host."""
     tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "ipconfig")
