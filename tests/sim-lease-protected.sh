@@ -9,6 +9,8 @@ mkdir -p "$TMP/bin" "$TMP/state"
 export SIM_LEASE_PREFIX=pool-test-
 export SIM_LEASE_POOL_SIZE=1
 export SIM_LEASE_STATE_DIR=$TMP/state
+# No protected device set: these fakes model the default set only.
+export SIM_LEASE_PROTECTED_SET=$TMP/no-protected-set
 export XCRUN_TRACE=$TMP/trace
 : >"$XCRUN_TRACE"
 

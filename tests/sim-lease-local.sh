@@ -2,8 +2,8 @@
 # Runs the sim-lease tests straight from a checkout, on Linux or macOS, without
 # building the Nix package: it assembles the same script the package wraps,
 # with simslim replaced by a stub that forwards to the test's fake ($FAKE_SIMSLIM).
-# Needs bash, coreutils, util-linux (flock), jq and python3 (for a stand-in of
-# argent's daemon); runs shellcheck if present.
+# Needs bash, coreutils, util-linux (flock), jq, GNU findutils, tar, gzip and
+# python3 (for a stand-in of argent's daemon); runs shellcheck if present.
 #
 #   bash tests/sim-lease-local.sh
 set -euo pipefail
@@ -39,6 +39,6 @@ else
   echo 'shellcheck: not installed, skipped'
 fi
 
-for test in protected devices recovery guard; do
+for test in protected devices recovery guard protected-set; do
   bash "$ROOT/tests/sim-lease-$test.sh" "$TMP/sim-lease"
 done

@@ -5,8 +5,10 @@
 # any process that does not hold that lease, and the ambiguous `booted` and
 # `all` simctl targets while any lease is live. It refuses every call that
 # names a protected simulator (sim-lease-protected.sh), by UDID or by name,
-# whatever the lease state. Everything else is handed unchanged to the next
-# xcrun (or xcodebuild) on PATH.
+# whatever the lease state, unless the call uses the protected device set
+# (--set) from outside any lease. It refuses every use of the protected set
+# from inside a lease. Everything else is handed unchanged to the next xcrun
+# (or xcodebuild) on PATH.
 #
 # A lease is held by the process tree of `sim-lease run`: it exports
 # SIM_LEASE_TOKEN, which matches the token in its lease record. This guards
@@ -141,9 +143,49 @@ refuse_ambiguous() {
 refuse_protected() {
   local command=$1 target=$2
   record_refusal - "$command"
-  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call may name it, inside or outside a lease."
-  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports."
+  guard_log "refusing '$command': $target is a protected simulator (not a pool member); no simctl or xcodebuild call may name it on the default device set, and none may erase or delete it anywhere, inside or outside a lease."
+  guard_log "use a pool simulator: 'sim-lease run [--device iphone|duo] -- COMMAND', through the SIM_UDID it exports. Protected simulators are used by hand, outside any lease, in their own device set (see the sim-lease documentation)."
   exit 77
+}
+
+# refuse_protected_set SUBCOMMAND: a leased command (one with a lease token)
+# tried to change something in the protected device set. Its sims belong to
+# no lease, and nothing run inside a lease may change them, whatever the
+# target; a read-only listing is let through (sim-lease counts the set).
+refuse_protected_set() {
+  local subcommand=$1
+  record_refusal "${SIM_LEASE_TOKEN:-}" "simctl --set (protected device set) $subcommand"
+  guard_log "refusing 'simctl --set ... $subcommand': that is the protected device set, and a command inside a sim-lease lease must not change it."
+  guard_log "inside 'sim-lease run', use the leased pool simulator through SIM_UDID; protected simulators are used by hand, outside any lease."
+  exit 77
+}
+
+# refuse_protected_group SUBCOMMAND TARGET WHERE: erase or delete of a keyword
+# target (all, booted, unavailable) that would reach a protected simulator in
+# WHERE (the device set it names). Refused for everyone, lease or not.
+refuse_protected_group() {
+  local subcommand=$1 target=$2 where=$3
+  record_refusal - "simctl $subcommand $target ($where)"
+  guard_log "refusing 'simctl $subcommand $target': in $where, '$target' would $subcommand a protected simulator too."
+  guard_log "name the simulator to $subcommand by UDID; protected simulators are never erased or deleted."
+  exit 77
+}
+
+# keyword_reaches_protected KEYWORD OPTION...: in the device set that
+# `simctl OPTION...` uses, KEYWORD (all, booted or unavailable) names a
+# protected simulator: one is listed, booted, or unavailable. Also true when
+# the set cannot be listed: the guard does not let a destructive keyword
+# through unchecked.
+keyword_reaches_protected() {
+  local keyword=${1,,} json protected
+  shift
+  json=$("$REAL_XCRUN" simctl "$@" list devices --json 2>/dev/null) || return 0
+  protected=$(printf '%s\n' "${PROTECTED_UDIDS[@]}" | "$JQ" -R 'ascii_upcase' | "$JQ" -sc .)
+  # shellcheck disable=SC2016 # jq's own variables
+  "$JQ" -e --arg k "$keyword" --argjson p "$protected" '
+    any(.devices[]?[]?; (.udid | ascii_upcase) as $u | any($p[]; . == $u) and
+      ($k == "all" or ($k == "booted" and .state == "Booted") or
+        ($k == "unavailable" and .isAvailable == false)))' <<<"$json" >/dev/null 2>&1 || [[ $? -gt 1 ]]
 }
 
 # is_protected_target TARGET: TARGET names a protected simulator, by UDID (any
@@ -417,18 +459,41 @@ argent_allowed() {
 # check_simctl ARG...: the arguments after `simctl`.
 check_simctl() {
   local -a args=("$@") targets=()
-  local i=0 subcommand='' arg index all_targets=0
+  local i=0 subcommand='' arg index all_targets=0 protected_set=0
+  local -a set_paths=() options=()
   while ((i < ${#args[@]})); do
     case ${args[i]} in
-      --set | --profiles) i=$((i + 2)) ;;
+      --set)
+        set_paths+=("${args[i + 1]:-}")
+        i=$((i + 2))
+        ;;
+      --set=*)
+        set_paths+=("${args[i]#--set=}")
+        i=$((i + 1))
+        ;;
+      --profiles) i=$((i + 2)) ;;
       -*) i=$((i + 1)) ;;
       *)
+        options=("${args[@]:0:i}")
         subcommand=${args[i]}
         i=$((i + 1))
         break
         ;;
     esac
   done
+  # Every --set counts, not only the one simctl would use.
+  for arg in "${set_paths[@]}"; do
+    if is_protected_set "$arg"; then
+      protected_set=1
+    fi
+  done
+  # Inside a lease, nothing but a read-only listing of the protected set.
+  if ((protected_set)) && [[ -n ${SIM_LEASE_TOKEN:-} ]]; then
+    case $subcommand in
+      '' | list | help) ;;
+      *) refuse_protected_set "$subcommand" ;;
+    esac
+  fi
   case $subcommand in
     '' | list | help | create | runtime) return 0 ;;
     # These take several devices; every other subcommand takes one device
@@ -449,9 +514,29 @@ check_simctl() {
     fi
   done
   ((${#targets[@]} > 0)) || return 0
-  # Protected sims first: refused whether or not any lease is live.
+  # Erase or delete of a keyword target, in any case, lease or not. On the
+  # protected set it always reaches the protected sims. In any other set it
+  # does while one of them is still there (before protect-migrate, or after
+  # protect-undo) and the keyword names it.
+  if [[ $subcommand == erase || $subcommand == delete ]]; then
+    for arg in "${targets[@]}"; do
+      case ${arg,,} in
+        all | booted | unavailable)
+          if ((protected_set)); then
+            refuse_protected_group "$subcommand" "$arg" "the protected device set"
+          elif keyword_reaches_protected "$arg" "${options[@]}"; then
+            refuse_protected_group "$subcommand" "$arg" "this device set"
+          fi
+          ;;
+      esac
+    done
+  fi
+  # Protected sims first, whether or not any lease is live. On the protected
+  # set (reached from outside a lease, above) people use them by hand, so
+  # only erase and delete stay refused there: none is wiped by mistake.
   for arg in "${targets[@]}"; do
-    if is_protected_target "$arg"; then
+    is_protected_target "$arg" || continue
+    if ((!protected_set)) || [[ $subcommand == erase || $subcommand == delete ]]; then
       refuse_protected "simctl $subcommand $arg" "$arg"
     fi
   done

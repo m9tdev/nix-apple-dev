@@ -260,6 +260,29 @@
                   bash ${./tests/sim-lease-guard.sh} ${sim-lease}/bin/sim-lease
                   touch $out
                 '';
+            # The protected device set: move, undo, clone from it, guard.
+            sim-lease-protected-set =
+              let
+                fakeSimslim = pkgs.writeShellScriptBin "simslim" ''
+                  exec "''${FAKE_SIMSLIM:?simslim is not stubbed in this test}" "$@"
+                '';
+                sim-lease = p.sim-lease.override { simslim = fakeSimslim; };
+              in
+              pkgs.runCommand "sim-lease-protected-set"
+                {
+                  nativeBuildInputs = [
+                    pkgs.coreutils
+                    pkgs.findutils
+                    pkgs.gnutar
+                    pkgs.gzip
+                    pkgs.jq
+                    pkgs.util-linux
+                  ];
+                }
+                ''
+                  bash ${./tests/sim-lease-protected-set.sh} ${sim-lease}/bin/sim-lease
+                  touch $out
+                '';
           }
         else
           {
