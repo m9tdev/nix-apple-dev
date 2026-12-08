@@ -698,4 +698,25 @@ by_hand erase all
 [[ ! -e $FAKE/violations ]] || fail "protected sim touched in the default set: $(cat "$FAKE/violations")"
 [[ $(wc -l <"$FAKE/protected-deletes") -eq 2 ]] || fail "a protected sim was deleted from the default set after the move"
 
+# 11. Moving them again right after an undo: the service still has the
+#     protected set's path open (empty), so it would not list the renamed
+#     staging set there. The move notices, takes the copies away again, keeps
+#     the originals and asks for a restart; after one it succeeds.
+run_cmd "$SIM_LEASE" protect-migrate
+expect_refused "Restart it" "a move into a path the service has open"
+for udid in "$GBO" "$DUO_BASE"; do
+  default_listed "$udid" || fail "a refused move left $udid unlisted in the default set"
+  [[ -f $DEFAULT_SET/$udid/data/marker ]] || fail "a refused move removed the original $udid"
+done
+[[ ! -e $PROTECTED_SET ]] || fail "a refused move left the protected set behind"
+! staging_left || fail "a refused move left a staging set behind"
+[[ $(wc -l <"$FAKE/protected-deletes") -eq 2 ]] || fail "a refused move deleted an original"
+fake_restart
+run_cmd "$SIM_LEASE" protect-migrate
+[[ $RC -eq 0 ]] || fail "the move after a restart failed: $OUT"
+for udid in "$GBO" "$DUO_BASE"; do
+  listed "$PROTECTED_SET" "$udid" || fail "$udid not in the protected set after the second move"
+  ! default_listed "$udid" || fail "$udid still in the default set after the second move"
+done
+
 echo 'protected-set test: PASS'

@@ -53,8 +53,8 @@ Usage:
 
 Commands:
   init     Create missing fixed pool sims, run simslim on each, then shut them down.
-           With --clone-from UDID, build each missing one as a clone of UDID, a
-           simulator of the protected device set, instead of creating it.
+           With --clone-from UDID, fill each missing one with the data of UDID,
+           a simulator of the protected device set.
   run      Queue for a boot slot, lease a pool sim, and run COMMAND with SIM_UDID.
   status   Show pool devices, lease liveness, booted devices, and orphans.
   undo     Reset one unprotected pool UDID for reuse: reclaim a stale lease, apply
@@ -62,10 +62,12 @@ Commands:
            it to stock instead (teardown): run refuses it until init.
   protect-migrate
            Move the protected sims out of the default device set into the
-           protected set (SIM_LEASE_PROTECTED_SET). Copies, verifies, backs up,
-           then removes; refuses while one is not shut down; safe to rerun.
+           protected set (SIM_LEASE_PROTECTED_SET): copy and verify in a staging
+           set, back up, rename it to the protected set, then delete the
+           originals. Refuses while one is not shut down; safe to rerun.
   protect-undo
-           Move them back into the default device set, the same way.
+           Move them back into the default device set. Takes two runs, with a
+           CoreSimulatorService restart (reboot, or log out and in) between.
 
 --device selects the pool: iphone (default, ${SIM_LEASE_PREFIX:-pool-}iphone-1..N)
 or duo (iPhone Duo, ${SIM_LEASE_PREFIX:-pool-}duo-1..N, one sim by default).
@@ -158,12 +160,87 @@ host_active_count() {
   printf '%s\n' "$((default + protected))"
 }
 
+# Moving devices between device sets. CoreSimulatorService scans a set once,
+# when it first opens it; after that it knows only the devices it creates,
+# clones or deletes there itself. A device folder copied into a set it already
+# has open (the default set always is) is not listed until the service
+# restarts, which would stop every running simulator. So:
+#
+# - a copy is verified in a fresh staging set, which the service has never
+#   opened and therefore scans;
+# - protect-migrate renames the verified staging set to the protected set,
+#   which must be new to the service, and deletes the originals from the
+#   default set through simctl;
+# - init --clone-from creates the pool member in the default set through
+#   simctl and fills its data folder from the base;
+# - protect-undo places the verified folders in the default set and finishes,
+#   deleting the protected copies through simctl, once a restart has made the
+#   default set list them.
+#
+# Originals are never removed until their copies are listed where they belong.
+
+# is_default_set SET: SET is the default device set.
+is_default_set() {
+  [[ $(normalize_path "$1") == "$(normalize_path "$DEFAULT_SET")" ]]
+}
+
+# uses_real_default_set SET: SET is the default set and SIM_LEASE_DEFAULT_SET
+# does not point it elsewhere (as a rehearsal or a test does).
+uses_real_default_set() {
+  [[ -z ${SIM_LEASE_DEFAULT_SET:-} ]] && is_default_set "$1"
+}
+
+# simctl_in SET ARG...: `xcrun simctl ARG...` on device set SET. The real
+# default set is addressed without --set, as every other tool addresses it.
+simctl_in() {
+  local set=$1
+  shift
+  if uses_real_default_set "$set"; then
+    xcrun simctl "$@"
+  else
+    xcrun simctl --set "$set" "$@"
+  fi
+}
+
+# real_xcrun: the first xcrun on PATH that is not the sim-lease guard. Only for
+# sim-lease's own deletes of a protected UDID after a verified move, which the
+# guard refuses to everyone else.
+real_xcrun() {
+  local dir candidate magic line2
+  local -a dirs
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    candidate=${dir:-.}/xcrun
+    [[ -f $candidate && -x $candidate ]] || continue
+    magic='' line2=''
+    IFS= read -r -n 2 magic <"$candidate" 2>/dev/null || true
+    if [[ $magic == '#!' ]]; then
+      { IFS= read -r _ && IFS= read -r line2; } <"$candidate" 2>/dev/null || true
+      [[ $line2 == '# sim-lease-guard: shim for xcrun and simctl' ]] && continue
+    fi
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  return 1
+}
+
+# delete_in_set SET UDID: delete device UDID from SET through simctl, so the
+# service forgets it at once, past the guard.
+delete_in_set() {
+  local set=$1 udid=$2 xcrun_path
+  xcrun_path=$(real_xcrun) || die "no xcrun on PATH besides the sim-lease guard"
+  if uses_real_default_set "$set"; then
+    "$xcrun_path" simctl delete "$udid"
+  else
+    "$xcrun_path" simctl --set "$set" delete "$udid"
+  fi
+}
+
 # set_device_field SET UDID FIELD: FIELD (name, state, runtime or deviceType)
-# of device UDID (any case) as `simctl --set SET list devices` shows it, or
-# nothing when that set does not list it.
+# of device UDID (any case) as SET lists it, or nothing when SET does not.
 set_device_field() {
   local set=$1 udid=$2 field=$3 json
-  json=$(xcrun simctl --set "$set" list devices --json) || die "cannot list the device set $set"
+  json=$(simctl_in "$set" list devices --json) || die "cannot list the device set $set"
   jq -r --arg u "$udid" --arg f "$field" '
     [.devices | to_entries[] | .key as $runtime | .value[] |
       select((.udid | ascii_upcase) == ($u | ascii_upcase)) |
@@ -183,30 +260,17 @@ set_device_dir() {
   return 1
 }
 
-# ensure_device_set SET: SET exists as a device set. simctl creates a set's
-# index (device_set.plist) on first use; a minimal one is written if it did
-# not, and CoreSimulator fills it in from the device folders.
-ensure_device_set() {
-  local set=$1
-  mkdir -p "$set"
-  xcrun simctl --set "$set" list devices --json >/dev/null || die "cannot open the device set $set"
-  [[ -e $set/device_set.plist ]] && return 0
-  cat >"$set/device_set.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>DefaultDevices</key>
-	<dict/>
-</dict>
-</plist>
-PLIST
+# set_lists SET UDID: SET exists and lists UDID. A missing set is not opened:
+# simctl would create it.
+set_lists() {
+  [[ -d $1 ]] || return 1
+  [[ -n $(set_device_field "$1" "$2" name) ]]
 }
 
-# copy_device_folder SRC DST: DST becomes a full copy of device folder SRC.
-# On macOS a simulator folder carries extended attributes, ACLs and file
-# flags, which GNU cp -pR drops: use ditto (or Apple's cp -c, which also clones
-# blocks on APFS). Elsewhere (the tests run on Linux, on plain folders) cp -a.
+# copy_device_folder SRC DST: DST becomes a full copy of folder SRC. On macOS
+# a simulator folder carries extended attributes, ACLs and file flags, which
+# GNU cp -pR drops: use ditto (or Apple's cp -c, which also clones blocks on
+# APFS). Elsewhere (the tests run on Linux, on plain folders) cp -a.
 copy_device_folder() {
   local src=$1 dst=$2
   if [[ ${OSTYPE:-} == darwin* && -x /usr/bin/ditto ]]; then
@@ -218,145 +282,9 @@ copy_device_folder() {
   fi
 }
 
-# copy_device_verified FROM_DIR TO_SET UDID: copy a device folder into TO_SET
-# (under a temporary name, renamed when complete) and check that TO_SET lists
-# UDID with the same name, runtime, device type and state as FROM_SET did.
-# The source set's listing is passed in as EXPECTED (see device_signature). On
-# a mismatch the copy is removed, the original is left untouched, and it fails.
-copy_device_verified() {
-  local from_dir=$1 to_set=$2 udid=$3 expected=$4 actual name
-  name=${from_dir##*/}
-  [[ ! -e $to_set/$name ]] || die "$to_set/$name already exists; refusing to overwrite it"
-  rm -rf "${to_set:?}/.$name.partial"
-  if ! copy_device_folder "$from_dir" "$to_set/.$name.partial"; then
-    rm -rf "${to_set:?}/.$name.partial"
-    die "cannot copy $from_dir to $to_set (disk full?); removed the partial copy, the original is untouched"
-  fi
-  mv "$to_set/.$name.partial" "$to_set/$name"
-  if ! actual=$(device_signature "$to_set" "$udid") || [[ $actual != "$expected" ]]; then
-    rm -rf "${to_set:?}/$name"
-    log "error: the copy of $udid in $to_set lists as '${actual:-nothing}', not '$expected'; removed the copy, the original is untouched"
-    return 1
-  fi
-}
-
-# set_lists SET UDID: SET exists and lists UDID. A missing set is not opened:
-# simctl would create it.
-set_lists() {
-  [[ -d $1 ]] || return 1
-  [[ -n $(set_device_field "$1" "$2" name) ]]
-}
-
-# clone_from_protected UDID NAME: build NAME in the default device set as a
-# clone of UDID, a shut-down simulator of the protected set, and print the new
-# UDID. simctl clone works only within one device set, so the clone is made
-# inside the protected set; its folder, already under the clone's own new UDID,
-# is then copied into the default set, verified there, and removed from the
-# protected set. The base itself is only read.
-clone_from_protected() {
-  local source=$1 name=$2 state udid dir expected
-  set_lists "$PROTECTED_SET" "$source" ||
-    die "$source is not in the protected set ($PROTECTED_SET); move it there with 'sim-lease protect-migrate', or check the UDID"
-  state=$(set_device_field "$PROTECTED_SET" "$source" state)
-  [[ $state == Shutdown ]] || die "$source is $state in the protected set; it can be cloned only while shut down"
-  udid=$(xcrun simctl --set "$PROTECTED_SET" clone "$source" "$name") || die "cannot clone $source in the protected set"
-  udid=${udid//[[:space:]]/}
-  [[ $udid =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || die "simctl clone printed '$udid', not a UDID"
-  # Everything below removes the clone; it must never be the base itself.
-  [[ ${udid^^} != "${source^^}" ]] || die "simctl clone printed the source UDID $source; touching nothing"
-  ! is_protected_udid "$udid" || die "simctl clone printed $udid, a protected UDID; touching nothing"
-  dir=$(set_device_dir "$PROTECTED_SET" "$udid") || die "the clone $udid has no folder in $PROTECTED_SET"
-  expected=$(device_signature "$PROTECTED_SET" "$udid") || die "the protected set does not list the clone $udid"
-  if ! copy_device_verified "$dir" "$DEFAULT_SET" "$udid" "$expected"; then
-    xcrun simctl --set "$PROTECTED_SET" delete "$udid" || log "warning: cannot delete the clone $udid from the protected set"
-    die "cannot move the clone of $source into the default set"
-  fi
-  # The clone is an ordinary sim, so simctl removes it from its set (and its index).
-  xcrun simctl --set "$PROTECTED_SET" delete "$udid" ||
-    die "moved the clone $udid into the default set, but cannot delete it from the protected set; delete it there by hand"
-  log "built $name ($udid) as a clone of $source from the protected set"
-  printf '%s\n' "$udid"
-}
-
-# cmd_protect migrate|undo: move the protected sims from the default device
-# set into the protected set (migrate), or back (undo). Each one is checked
-# first (none may be in use), then copied and verified in the target set,
-# backed up, and only then removed from the source set. A sim already in the
-# target set is left as it is, so a rerun finishes or confirms the move.
-cmd_protect() {
-  local direction=$1 from to from_name to_name udid dir state expected backup
-  local -a moves=()
-  if [[ $direction == migrate ]]; then
-    from=$DEFAULT_SET to=$PROTECTED_SET from_name='the default set' to_name='the protected set'
-  else
-    from=$PROTECTED_SET to=$DEFAULT_SET from_name='the protected set' to_name='the default set'
-  fi
-  [[ $(normalize_path "$from") != "$(normalize_path "$to")" ]] ||
-    die "the protected set and the default set are the same directory ($to)"
-  validate_settings
-  ensure_state
-  # No init or run lists the sets while they change.
-  exec 9<>"$QUEUE_LOCK"
-  flock -x 9
-
-  for udid in "${PROTECTED_UDIDS[@]}"; do
-    if set_lists "$from" "$udid"; then
-      if set_lists "$to" "$udid"; then
-        die "$udid is in both $from_name and $to_name (an interrupted move?); keep the complete copy, remove the other by hand (backups: $BACKUP_DIR), and rerun"
-      fi
-      state=$(set_device_field "$from" "$udid" state)
-      [[ $state == Shutdown ]] ||
-        die "$udid is $state in $from_name; shut it down first, then rerun (nothing was moved)"
-      set_device_dir "$from" "$udid" >/dev/null || die "$from_name lists $udid, but $from has no folder for it"
-      moves+=("$udid")
-    elif set_lists "$to" "$udid"; then
-      log "$udid is already in $to_name ($to)"
-    else
-      log "$udid is in neither set; nothing to move"
-    fi
-  done
-
-  if ((${#moves[@]} == 0)); then
-    log "nothing to move"
-    return 0
-  fi
-  if ((DRY_RUN)); then
-    for udid in "${moves[@]}"; do
-      dir=$(set_device_dir "$from" "$udid")
-      log "would move $udid ($(set_device_field "$from" "$udid" name), $(du -sh "$dir" | cut -f1)) from $from_name ($from) to $to_name ($to): copy, verify, back up to $BACKUP_DIR, then remove it from $from_name"
-    done
-    return 0
-  fi
-
-  ensure_device_set "$to"
-  for udid in "${moves[@]}"; do
-    dir=$(set_device_dir "$from" "$udid")
-    expected=$(device_signature "$from" "$udid") || die "$from_name no longer lists $udid; nothing was removed"
-    log "copying $udid to $to_name"
-    copy_device_verified "$dir" "$to" "$udid" "$expected" ||
-      die "stopped before removing anything from $from_name; earlier copies in $to_name are complete and verified"
-  done
-  for udid in "${moves[@]}"; do
-    dir=$(set_device_dir "$from" "$udid")
-    if ! backup=$(backup_device "$dir"); then
-      rm -rf "${to:?}/${dir##*/}"
-      die "cannot back up $udid to $BACKUP_DIR; removed its copy from $to_name, the original is untouched"
-    fi
-    log "backup of $udid: $backup"
-    # Someone may have booted it while it was being copied or backed up.
-    state=$(set_device_field "$from" "$udid" state)
-    if [[ $state != Shutdown ]]; then
-      rm -rf "${to:?}/${dir##*/}"
-      die "$udid is $state in $from_name now; removed its copy from $to_name, the original is untouched (backup: $backup). Shut it down and rerun"
-    fi
-    # The folder itself, not simctl delete: the guard refuses deleting a
-    # protected UDID, and the copy and backup are already in place.
-    rm -rf "$dir"
-    if set_lists "$from" "$udid"; then
-      log "warning: $from_name still lists $udid after its folder was removed"
-    fi
-    log "moved $udid to $to_name ($to)"
-  done
+# tree_listing DIR: every path under DIR, relative and sorted.
+tree_listing() {
+  (cd "$1" && find . | LC_ALL=C sort)
 }
 
 # device_signature SET UDID: name|runtime|deviceType|state as SET lists it.
@@ -383,6 +311,242 @@ backup_device() {
     return 1
   fi
   printf '%s\n' "$file"
+}
+
+# clone_from_protected UDID NAME: build NAME in the default device set from
+# UDID, a shut-down simulator of the protected set, and print the new UDID.
+# simctl clone works only within one set, and a folder copied into the default
+# set would not be listed, so the member is created there through simctl (with
+# the base's device type and runtime) and its data folder is replaced by a
+# copy of the base's. The protected set is only read.
+clone_from_protected() {
+  local source=$1 name=$2 base state runtime type udid dir expected
+  if ! base=$(set_device_dir "$PROTECTED_SET" "$source") || ! set_lists "$PROTECTED_SET" "$source"; then
+    die "$source is not in the protected set ($PROTECTED_SET); move it there with 'sim-lease protect-migrate', or check the UDID"
+  fi
+  state=$(set_device_field "$PROTECTED_SET" "$source" state)
+  [[ $state == Shutdown ]] || die "$source is $state in the protected set; it can be cloned only while shut down"
+  runtime=$(set_device_field "$PROTECTED_SET" "$source" runtime)
+  type=$(set_device_field "$PROTECTED_SET" "$source" deviceType)
+  [[ -n $runtime && -n $type ]] || die "the protected set lists $source without a runtime or device type"
+  udid=$(xcrun simctl create "$name" "$type" "$runtime") || die "cannot create $name ($type, $runtime)"
+  udid=${udid//[[:space:]]/}
+  [[ $udid =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || die "simctl create printed '$udid', not a UDID"
+  # Everything below writes into the new member; it must be a new device.
+  [[ ${udid^^} != "${source^^}" ]] || die "simctl create printed the base's UDID $source; touching nothing"
+  ! is_protected_udid "$udid" || die "simctl create printed $udid, a protected UDID; touching nothing"
+  dir=$(set_device_dir "$DEFAULT_SET" "$udid") || die "the new member $udid has no folder in $DEFAULT_SET"
+  if [[ -d $base/data ]]; then
+    rm -rf "${dir:?}/.data.partial" "${dir:?}/.data.old"
+    if ! copy_device_folder "$base/data" "$dir/.data.partial" ||
+      [[ $(tree_listing "$base/data") != "$(tree_listing "$dir/.data.partial")" ]]; then
+      rm -rf "${dir:?}/.data.partial"
+      xcrun simctl delete "$udid" || log "warning: cannot delete the unfinished member $udid"
+      die "cannot copy the data of $source into $name; deleted the unfinished member"
+    fi
+    if [[ -e $dir/data ]]; then
+      mv "$dir/data" "$dir/.data.old"
+    fi
+    mv "$dir/.data.partial" "$dir/data"
+    rm -rf "${dir:?}/.data.old"
+  fi
+  expected="$name|$runtime|$type|Shutdown"
+  if [[ $(device_signature "$DEFAULT_SET" "$udid" || true) != "$expected" ]]; then
+    xcrun simctl delete "$udid" || log "warning: cannot delete the unfinished member $udid"
+    die "the new member $udid does not list as '$expected'; deleted it"
+  fi
+  log "built $name ($udid) from $source in the protected set"
+  printf '%s\n' "$udid"
+}
+
+# A staging set being filled by this run; removed if the run stops.
+PROTECT_STAGING=
+
+# remove_stale_staging: staging sets left by an interrupted run (the queue
+# lock is held, so no other run owns one).
+remove_stale_staging() {
+  local dir
+  for dir in "${PROTECTED_SET%/*}"/.sim-lease-staging.* "${DEFAULT_SET%/*}"/.sim-lease-staging.*; do
+    [[ -d $dir ]] || continue
+    log "removing the staging set $dir left by an interrupted run"
+    rm -rf "$dir"
+  done
+}
+
+# undo_pending_file: written when protect-undo has placed the folders in the
+# default set and waits for a CoreSimulatorService restart. Kept with the
+# backups: /tmp does not survive a reboot.
+undo_pending_file() {
+  printf '%s/protect-undo.pending\n' "$BACKUP_DIR"
+}
+
+# finish_undo: after a restart, the default set lists the placed folders;
+# delete the protected copies through simctl.
+finish_undo() {
+  local pending line udid expected actual
+  local -a entries=()
+  pending=$(undo_pending_file)
+  mapfile -t entries <"$pending"
+  for line in "${entries[@]}"; do
+    udid=${line%%|*} expected=${line#*|}
+    actual=$(device_signature "$DEFAULT_SET" "$udid" || true)
+    if [[ -z $actual ]]; then
+      die "$udid is placed in the default set but not listed there yet: restart CoreSimulatorService while no simulator runs (reboot, or log out and in), then run 'sim-lease protect-undo' again. Nothing was changed"
+    fi
+    [[ $actual == "$expected" ]] ||
+      die "the default set lists $udid as '$actual', not '$expected'; check it by hand (backups: $BACKUP_DIR). Nothing was changed"
+    if set_lists "$PROTECTED_SET" "$udid"; then
+      [[ $(set_device_field "$PROTECTED_SET" "$udid" state) == Shutdown ]] ||
+        die "$udid is in use in the protected set; shut it down, then rerun. Nothing was changed"
+    fi
+  done
+  for line in "${entries[@]}"; do
+    udid=${line%%|*}
+    if set_lists "$PROTECTED_SET" "$udid"; then
+      delete_in_set "$PROTECTED_SET" "$udid" ||
+        die "cannot delete $udid from the protected set; it is also in the default set now"
+    fi
+    log "moved $udid to the default set ($DEFAULT_SET)"
+  done
+  rm -f "$pending"
+}
+
+# cmd_protect migrate|undo: move the protected sims from the default device
+# set into the protected set (migrate), or back (undo). Each one is checked
+# first (none may be in use or in both sets), copied into a staging set and
+# verified there, backed up, and checked again; see the notes above for the
+# rest. A sim already in the target set is left as it is, so a rerun confirms
+# a finished move.
+cmd_protect() {
+  local direction=$1 from to from_name to_name udid dir state backup actual staging
+  local -a moves=()
+  local -A expected=()
+  if [[ $direction == migrate ]]; then
+    from=$DEFAULT_SET to=$PROTECTED_SET from_name='the default set' to_name='the protected set'
+  else
+    from=$PROTECTED_SET to=$DEFAULT_SET from_name='the protected set' to_name='the default set'
+  fi
+  [[ $(normalize_path "$from") != "$(normalize_path "$to")" ]] ||
+    die "the protected set and the default set are the same directory ($to)"
+  validate_settings
+  ensure_state
+  # No init or run lists the sets while they change.
+  exec 9<>"$QUEUE_LOCK"
+  flock -x 9
+
+  if [[ $direction == undo && -f $(undo_pending_file) ]]; then
+    ((DRY_RUN)) && {
+      log "would finish the undo started earlier: delete the protected copies once the default set lists the placed folders"
+      return 0
+    }
+    finish_undo
+    return 0
+  fi
+
+  for udid in "${PROTECTED_UDIDS[@]}"; do
+    if set_lists "$from" "$udid"; then
+      # A set without a folder for it is not opened: the service would then
+      # have it open, empty, before the move.
+      if set_device_dir "$to" "$udid" >/dev/null && set_lists "$to" "$udid"; then
+        die "$udid is in both $from_name and $to_name (an interrupted move?); keep the complete copy, remove the other by hand (backups: $BACKUP_DIR), and rerun"
+      fi
+      state=$(set_device_field "$from" "$udid" state)
+      [[ $state == Shutdown ]] ||
+        die "$udid is $state in $from_name; shut it down first, then rerun (nothing was moved)"
+      dir=$(set_device_dir "$from" "$udid") || die "$from_name lists $udid, but $from has no folder for it"
+      [[ ! -e $to/${dir##*/} ]] || die "$to already has a folder ${dir##*/} that it does not list; remove it by hand and rerun"
+      moves+=("$udid")
+    elif set_device_dir "$to" "$udid" >/dev/null && set_lists "$to" "$udid"; then
+      log "$udid is already in $to_name ($to)"
+    else
+      log "$udid is in neither set; nothing to move"
+    fi
+  done
+
+  if ((${#moves[@]} == 0)); then
+    log "nothing to move"
+    return 0
+  fi
+  if ((DRY_RUN)); then
+    for udid in "${moves[@]}"; do
+      dir=$(set_device_dir "$from" "$udid")
+      log "would move $udid ($(set_device_field "$from" "$udid" name), $(du -sh "$dir" | cut -f1)) from $from_name ($from) to $to_name ($to): copy and verify in a staging set, back up to $BACKUP_DIR, then place it and remove it from $from_name"
+    done
+    return 0
+  fi
+  if [[ $direction == migrate && -e $to ]]; then
+    for dir in "$to"/*/; do
+      [[ -d $dir ]] && die "$to already exists and holds device folders; CoreSimulatorService lists no device added to a set it has open. Move them away by hand and rerun"
+    done
+    # An empty leftover (an earlier undo): replaced by the staging set.
+    rm -rf "${to:?}"
+  fi
+
+  remove_stale_staging
+  mkdir -p "${to%/*}"
+  staging=$(mktemp -d "${to%/*}/.sim-lease-staging.XXXXXX") || die "cannot create a staging set next to $to"
+  PROTECT_STAGING=$staging
+  trap '[[ -z $PROTECT_STAGING ]] || rm -rf "$PROTECT_STAGING"' EXIT
+  # Copy everything before the service first opens the staging set.
+  for udid in "${moves[@]}"; do
+    dir=$(set_device_dir "$from" "$udid")
+    expected[$udid]=$(device_signature "$from" "$udid") || die "$from_name no longer lists $udid; nothing was changed"
+    log "copying $udid to a staging set"
+    copy_device_folder "$dir" "$staging/${dir##*/}" ||
+      die "cannot copy $dir (disk full?); removed the staging set, the original is untouched"
+  done
+  for udid in "${moves[@]}"; do
+    actual=$(device_signature "$staging" "$udid" || true)
+    [[ $actual == "${expected[$udid]}" ]] ||
+      die "the copy of $udid in the staging set lists as '${actual:-nothing}', not '${expected[$udid]}'; removed it, the original is untouched"
+  done
+  for udid in "${moves[@]}"; do
+    dir=$(set_device_dir "$from" "$udid")
+    backup=$(backup_device "$dir") ||
+      die "cannot back up $udid to $BACKUP_DIR; removed its copy, the original is untouched"
+    log "backup of $udid: $backup"
+  done
+  # Someone may have booted one while it was being copied or backed up.
+  for udid in "${moves[@]}"; do
+    state=$(set_device_field "$from" "$udid" state)
+    [[ $state == Shutdown ]] ||
+      die "$udid is $state in $from_name now; removed its copy, the original is untouched. Shut it down and rerun"
+  done
+
+  if [[ $direction == migrate ]]; then
+    mv "$staging" "$to" || die "cannot rename the staging set to $to; the originals are untouched"
+    PROTECT_STAGING=
+    for udid in "${moves[@]}"; do
+      actual=$(device_signature "$to" "$udid" || true)
+      if [[ $actual != "${expected[$udid]}" ]]; then
+        # The service has had this path open before (it cannot be told to
+        # look again without a restart): take the copies away again.
+        mv "$to" "$staging" && PROTECT_STAGING=$staging
+        die "$to_name does not list the copy of $udid ('${actual:-nothing}'): CoreSimulatorService has had $to open before. Restart it while no simulator runs (reboot, or log out and in), then rerun; the originals are untouched"
+      fi
+    done
+    for udid in "${moves[@]}"; do
+      delete_in_set "$from" "$udid" ||
+        die "the copy of $udid is listed in $to_name, but deleting the original failed; check both, then delete the original with '$(real_xcrun) simctl delete $udid'"
+      if set_lists "$from" "$udid"; then
+        die "$from_name still lists $udid after deleting it; check it by hand"
+      fi
+      log "moved $udid to $to_name ($to)"
+    done
+    return 0
+  fi
+
+  # undo: place the verified folders in the default set; the service lists them
+  # after its next restart, and a rerun then finishes.
+  : >"$(undo_pending_file)"
+  mkdir -p "$to"
+  for udid in "${moves[@]}"; do
+    dir=$(set_device_dir "$staging" "$udid")
+    mv "$dir" "$to/${dir##*/}" || die "cannot place $udid in $to"
+    printf '%s|%s\n' "$udid" "${expected[$udid]}" >>"$(undo_pending_file)"
+    log "placed $udid in $to_name ($to)"
+  done
+  log "the copies are in place, but CoreSimulatorService lists a folder added to the default set only after it restarts: restart CoreSimulatorService while no simulator runs (reboot, or log out and in), then run 'sim-lease protect-undo' again to finish. Until then the protected simulators stay in the protected set; leave them shut down"
 }
 
 # Flatten simctl's runtime-keyed object and retain the runtime on each record.

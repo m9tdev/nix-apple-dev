@@ -2,7 +2,7 @@
 # Known non-pool devices, shared by sim-lease and its xcrun/simctl/xcodebuild
 # guard (the packaging puts this file in front of both). sim-lease never acts
 # on them as pool sims: only protect-migrate and protect-undo move them between
-# device sets, and init --clone-from clones one inside the protected set. The
+# device sets, and init --clone-from copies one's data into a new pool sim. The
 # guard refuses every call that names one, whatever the lease state, except a
 # call on the protected set (--set) from outside any lease that does not erase
 # or delete one: that is how people use them by hand. It refuses every change
