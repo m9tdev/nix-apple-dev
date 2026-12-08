@@ -267,16 +267,123 @@ set_lists() {
   [[ -n $(set_device_field "$1" "$2" name) ]]
 }
 
-# copy_device_folder SRC DST: DST becomes a full copy of folder SRC. On macOS
-# a simulator folder carries extended attributes, ACLs and file flags, which
-# GNU cp -pR drops: use ditto (or Apple's cp -c, which also clones blocks on
-# APFS). Elsewhere (the tests run on Linux, on plain folders) cp -a.
+# Copies and backups. On one volume a copy can share the original's blocks
+# (APFS clonefile on macOS, a reflink elsewhere) and take next to no space:
+# simulator folders run to gigabytes. Apple's cp -c and ditto --clone fall back
+# to a full copy without saying so, so on macOS cloning is decided up front:
+# source and target must be on the same APFS volume. A full copy is made only
+# after plan_copies has found room for it, with SPACE_HEADROOM_KIB to spare.
+SPACE_HEADROOM_KIB=1048576
+
+# existing_dir DIR: DIR, or its nearest ancestor that exists.
+existing_dir() {
+  local dir=$1
+  while [[ ! -d $dir && $dir == /*/* ]]; do
+    dir=${dir%/*}
+  done
+  printf '%s\n' "$dir"
+}
+
+# volume_of DIR: the mount point of the filesystem that holds DIR.
+volume_of() {
+  local line mount_point
+  line=$(df -P "$(existing_dir "$1")" | tail -n 1)
+  read -r _ _ _ _ _ mount_point <<<"$line"
+  printf '%s\n' "$mount_point"
+}
+
+# free_kib DIR: the free KiB on the filesystem that holds DIR.
+free_kib() {
+  local line avail
+  line=$(df -Pk "$(existing_dir "$1")" | tail -n 1)
+  read -r _ _ _ avail _ <<<"$line"
+  printf '%s\n' "$avail"
+}
+
+# size_kib PATH: the apparent size of PATH in KiB, what a full copy may need.
+size_kib() {
+  local out
+  out=$(du -sk --apparent-size "$1" 2>/dev/null) || out=$(du -A -s -k "$1") || return 1
+  printf '%s\n' "${out%%[[:space:]]*}"
+}
+
+# gib KIB: KIB in GiB, with one decimal.
+gib() {
+  printf '%d.%d' $(($1 / 1048576)) $(($1 % 1048576 * 10 / 1048576))
+}
+
+# can_clone SRC DSTDIR: a copy of SRC into DSTDIR can share SRC's blocks.
+can_clone() {
+  local src=$1 dst file probe src_dev dst_dev
+  dst=$(existing_dir "$2")
+  if [[ ${OSTYPE:-} == darwin* ]]; then
+    src_dev=$(/usr/bin/stat -f %d "$src" 2>/dev/null) || return 1
+    dst_dev=$(/usr/bin/stat -f %d "$dst" 2>/dev/null) || return 1
+    [[ -n $src_dev && $src_dev == "$dst_dev" ]] || return 1
+    /sbin/mount | grep -qF " on $(volume_of "$dst") (apfs,"
+    return
+  fi
+  # Elsewhere, try a reflink of one small file (a reflink of a large one can
+  # take a while).
+  file=$(find "$src" -type f -size -64k -print -quit 2>/dev/null)
+  [[ -n $file ]] || return 0
+  probe=$(mktemp "$dst/.sim-lease-probe.XXXXXX") || return 1
+  rm -f "$probe"
+  if cp --reflink=always "$file" "$probe" 2>/dev/null; then
+    rm -f "$probe"
+    return 0
+  fi
+  rm -f "$probe"
+  return 1
+}
+
+# plan_copies SRC DSTDIR [SRC DSTDIR ...]: check that copies of each SRC into
+# its DSTDIR fit: clones take no space, full copies their size, summed per
+# volume, with SPACE_HEADROOM_KIB left over. With DRY_RUN, say which each
+# would be. Fails, saying why, if they do not fit.
+plan_copies() {
+  local src dst volume need free fits=0
+  local -A needs=() dirs=()
+  while (($# >= 2)); do
+    src=$1 dst=$2
+    shift 2
+    if can_clone "$src" "$dst"; then
+      ((DRY_RUN)) && log "would clone $src into $dst (no extra space)"
+      continue
+    fi
+    need=$(size_kib "$src") || die "cannot measure the size of $src"
+    volume=$(volume_of "$dst")
+    needs[$volume]=$((${needs[$volume]:-0} + need))
+    dirs[$volume]=$dst
+    ((DRY_RUN)) && log "would copy $src in full into $dst ($(gib "$need") GiB)"
+  done
+  for volume in "${!needs[@]}"; do
+    free=$(free_kib "${dirs[$volume]}")
+    if ((free < needs[$volume] + SPACE_HEADROOM_KIB)); then
+      log "not enough free space on $volume: the full copies need $(gib "${needs[$volume]}") GiB, plus 1 GiB to spare, and it has $(gib "$free") GiB free"
+      fits=1
+    fi
+  done
+  return "$fits"
+}
+
+# copy_device_folder SRC DST: DST becomes a copy of folder SRC with its
+# extended attributes, ACLs and file flags (GNU cp -pR would drop them on
+# macOS): a clone where possible, else a full copy (ditto on macOS).
 copy_device_folder() {
   local src=$1 dst=$2
-  if [[ ${OSTYPE:-} == darwin* && -x /usr/bin/ditto ]]; then
+  if can_clone "$src" "${dst%/*}"; then
+    log "cloning $src (no extra space)"
+    if [[ ${OSTYPE:-} == darwin* ]]; then
+      /bin/cp -c -R -p "$src" "$dst"
+    else
+      cp -a --reflink=always "$src" "$dst"
+    fi
+    return
+  fi
+  log "copying $src in full"
+  if [[ ${OSTYPE:-} == darwin* ]]; then
     /usr/bin/ditto "$src" "$dst"
-  elif [[ ${OSTYPE:-} == darwin* ]]; then
-    /bin/cp -c -pR "$src" "$dst"
   else
     cp -a "$src" "$dst"
   fi
@@ -300,17 +407,27 @@ device_signature() {
   printf '%s\n' "${out[*]}"
 }
 
-# backup_device DIR: a tarball of device folder DIR in BACKUP_DIR; prints it.
-# Fails, leaving no partial tarball, if it cannot write one.
+# backup_device DIR: a backup of device folder DIR in BACKUP_DIR, printed: a
+# clone of the folder where possible (no extra space), else a tarball. Fails,
+# leaving nothing behind, if it cannot write one.
 backup_device() {
-  local dir=$1 file
+  local dir=$1 base
   mkdir -p "$BACKUP_DIR" 2>/dev/null || return 1
-  file=$BACKUP_DIR/${dir##*/}-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz
-  if ! tar -czf "$file" -C "${dir%/*}" "${dir##*/}"; then
-    rm -f "$file"
+  base=$BACKUP_DIR/${dir##*/}-$(date -u +%Y%m%dT%H%M%SZ)-$$
+  if can_clone "$dir" "$BACKUP_DIR"; then
+    if ! copy_device_folder "$dir" "$base" ||
+      [[ $(tree_listing "$dir") != "$(tree_listing "$base")" ]]; then
+      rm -rf "${base:?}"
+      return 1
+    fi
+    printf '%s\n' "$base"
+    return 0
+  fi
+  if ! tar -czf "$base.tar.gz" -C "${dir%/*}" "${dir##*/}"; then
+    rm -f "$base.tar.gz"
     return 1
   fi
-  printf '%s\n' "$file"
+  printf '%s\n' "$base.tar.gz"
 }
 
 # clone_from_protected UDID NAME: build NAME in the default device set from
@@ -332,6 +449,9 @@ clone_from_protected() {
   runtime=$(set_device_field "$PROTECTED_SET" "$source" runtime)
   type=$(set_device_field "$PROTECTED_SET" "$source" deviceType)
   [[ -n $runtime && -n $type ]] || die "the protected set lists $source without a runtime or device type"
+  if [[ -d $base/data ]]; then
+    plan_copies "$base/data" "$DEFAULT_SET" || die "stopping before creating $name; nothing was changed"
+  fi
   udid=$(xcrun simctl create "$name" "$type" "$runtime") || die "cannot create $name ($type, $runtime)"
   udid=${udid//[[:space:]]/}
   [[ $udid =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || die "simctl create printed '$udid', not a UDID"
@@ -484,13 +604,20 @@ cmd_protect() {
     log "nothing to move"
     return 0
   fi
+  local -a copies=()
+  for udid in "${moves[@]}"; do
+    dir=$(set_device_dir "$from" "$udid")
+    copies+=("$dir" "${to%/*}" "$dir" "$BACKUP_DIR")
+  done
   if ((DRY_RUN)); then
     for udid in "${moves[@]}"; do
       dir=$(set_device_dir "$from" "$udid")
       log "would move $udid ($(set_device_field "$from" "$udid" name), $(du -sh "$dir" | cut -f1)) from $from_name ($from) to $to_name ($to): copy and verify in a staging set, back up to $BACKUP_DIR, then place it and remove it from $from_name"
     done
+    plan_copies "${copies[@]}" || log "would stop before copying anything: not enough free space"
     return 0
   fi
+  plan_copies "${copies[@]}" || die "stopping before copying anything; nothing was changed"
   if [[ $direction == migrate && -e $to ]]; then
     # An empty leftover (an earlier undo) is replaced by the staging set; it
     # may hold only the set's index and Finder's .DS_Store.

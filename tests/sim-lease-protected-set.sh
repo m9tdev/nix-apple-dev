@@ -284,7 +284,8 @@ done
 exec "$FAKE_BIN/xcrun" "$@"
 SH
 # cp with --reflink=always made to fail (FAKE_REFLINK=0) or to succeed as a
-# plain copy (FAKE_REFLINK=1), so both copy paths run on any filesystem. Each
+# plain copy (FAKE_REFLINK=1; --reflink=never, as a reflink of a large sparse
+# file can be slow), so both copy paths run on any filesystem. Each
 # reflink copy that succeeds is logged in $FAKE/reflinks.
 REAL_CP=$(command -v cp)
 export REAL_CP
@@ -301,7 +302,7 @@ done
 ((reflink)) || exec "$REAL_CP" "$@"
 case ${FAKE_REFLINK:-} in
   0) echo 'cp: failed to clone: Operation not supported' >&2; exit 1 ;;
-  1) "$REAL_CP" "${args[@]}" || exit ;;
+  1) "$REAL_CP" --reflink=never "${args[@]}" || exit ;;
   *) "$REAL_CP" "$@" || exit ;;
 esac
 echo "$*" >>"$FAKE/reflinks"
@@ -514,6 +515,18 @@ else
   FAKE_REFLINK=1 space_run protect-migrate
   space_moved "a migrate that can clone"
   [[ -s $FAKE/reflinks ]] || fail "no copy used a reflink"
+  # A small sim where no clone is possible: copied in full, as it fits, and
+  # backed up as a tarball.
+  A3=$(xcrun simctl --set "$S/Devices" create small-base "$IPHONE_TYPE" "$IPHONE_RUNTIME")
+  echo 'data of small-base' >"$S/Devices/$A3/data/marker"
+  run_cmd env FAKE_REFLINK=0 SIM_LEASE_DEFAULT_SET="$S/Devices" SIM_LEASE_PROTECTED_SET="$S/Protected3" \
+    SIM_LEASE_BACKUP_DIR="$S/backups3" SIM_LEASE_PROTECTED_UDIDS="$A3" "$SIM_LEASE" protect-migrate
+  [[ $RC -eq 0 ]] || fail "a full copy that fits failed: $OUT"
+  grep -q "copying $S/Devices/$A3 in full" <<<"$OUT" || fail "a migrate that cannot clone did not copy in full: $OUT"
+  listed "$S/Protected3" "$A3" || fail "a full copy that fits did not move the sim"
+  backup=$(sed -n "s/^sim-lease: backup of $A3: //p" <<<"$OUT")
+  { [[ $backup == *.tar.gz ]] && tar -tzf "$backup" | grep -qx "$A3/data/marker"; } ||
+    fail "a migrate that cannot clone did not back up as a tarball: $OUT"
 fi
 rm -rf "$S"
 
@@ -620,7 +633,7 @@ for udid in "$GBO" "$DUO_BASE"; do
   listed "$PROTECTED_SET" "$udid" || fail "$udid not listed in the protected set"
   ! default_listed "$udid" || fail "the default set still lists $udid"
   backup=$(sed -n "s/^sim-lease: backup of $udid: //p" <<<"$OUT")
-  [[ -n $backup && -f $backup && $backup == "$BACKUPS"/* ]] || fail "no backup path printed for $udid: $OUT"
+  [[ -n $backup && -e $backup && $backup == "$BACKUPS"/* ]] || fail "no backup path printed for $udid: $OUT"
   if [[ -d $backup ]]; then
     [[ -f $backup/data/marker ]] || fail "the backup folder of $udid lacks its data"
   else
@@ -842,6 +855,16 @@ no_duo_member || fail "a clone that does not list as expected was kept"
 run_cmd env FAKE_CREATE_PRINTS="$GBO" "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE"
 expect_refused "a protected UDID" "a create that printed a protected UDID"
 listed "$PROTECTED_SET" "$GBO" || fail "a create that printed a protected UDID changed $GBO"
+# The base's data cannot be cloned and a full copy would not fit: refuse
+# before creating the member. (Where cloning works natively, as on a Mac,
+# FAKE_REFLINK has no effect and this is skipped.)
+if [[ $(uname) != Darwin ]]; then
+  truncate -s 8T "$PROTECTED_SET/$DUO_BASE/data/huge"
+  run_cmd timeout 300 env FAKE_REFLINK=0 "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE"
+  expect_refused "not enough free space" "a clone whose data copy does not fit"
+  no_duo_member || fail "a clone whose data copy does not fit created a member"
+  rm -f "$PROTECTED_SET/$DUO_BASE/data/huge"
+fi
 # If simctl create printed the base's own UDID, filling "the new member" would
 # overwrite a device of that UDID in the default set. Here an unprotected base
 # is in both sets, so only the same-UDID check can stop it.

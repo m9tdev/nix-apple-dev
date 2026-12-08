@@ -456,8 +456,7 @@ test ! -e ~/Library/Developer/CoreSimulator/ProtectedDevices && echo 'no protect
 xcrun simctl list devices | grep -E 'EDD04C40|E1C0D127'                # both (Shutdown)
 which -a xcrun                                                         # the guard first, then /usr/bin/xcrun
 df -h ~                                                                # free space
-du -sh ~/Library/Developer/CoreSimulator/Devices/EDD04C40-B5A6-4135-A2BB-19444D4E00B4 \
-  ~/Library/Developer/CoreSimulator/Devices/E1C0D127-94F5-4FF6-B9D8-400507B67947
+sim-lease protect-migrate --dry-run                                    # "would clone" for each copy and backup
 ```
 
 Then the rehearsal. Its backups go outside `$R`, so they outlive it:
@@ -471,17 +470,20 @@ TYPE=com.apple.CoreSimulator.SimDeviceType.iPhone-17
 A=$(xcrun simctl --set "$R/Devices" create rehearsal-base "$TYPE" "$RUNTIME")
 mkdir -p "$R/Devices/$A/data" && echo rehearsal >"$R/Devices/$A/data/rehearsal-marker"
 (cd "$R/Devices/$A" && find . | sort) >"$B/tree-before"
-xattr -lr "$R/Devices/$A" >"$B/xattr-before"
+# macOS adds an empty com.apple.provenance attribute to copied files: leave it out.
+xattrs() { (cd "$1" && xattr -lr . | grep -v ': com.apple.provenance:' | sort); }
+xattrs "$R/Devices/$A" >"$B/xattr-before"
 export SIM_LEASE_DEFAULT_SET=$R/Devices SIM_LEASE_PROTECTED_SET=$R/ProtectedDevices \
   SIM_LEASE_BACKUP_DIR=$B SIM_LEASE_PROTECTED_UDIDS=$A
 
 # Migrate: A leaves the first set and lists, Shutdown, in the second.
-sim-lease protect-migrate --dry-run
-sim-lease protect-migrate
+sim-lease protect-migrate --dry-run                                    # "would clone"
+sim-lease protect-migrate                                              # "cloning", twice
+df -h ~                                                                # about as before
 xcrun simctl --set "$R/Devices" list devices | grep -c "$A"            # 0
 xcrun simctl --set "$R/ProtectedDevices" list devices | grep "$A"      # (Shutdown)
 (cd "$R/ProtectedDevices/$A" && find . | sort) | diff "$B/tree-before" -   # no output
-xattr -lr "$R/ProtectedDevices/$A" | sed "s#$R/ProtectedDevices#$R/Devices#" | diff "$B/xattr-before" -
+xattrs "$R/ProtectedDevices/$A" | diff "$B/xattr-before" -            # no output
 xcrun simctl --set "$R/ProtectedDevices" delete "$A"; echo "exit $?"   # exit 77: the guard refuses
 xcrun simctl --set "$R/ProtectedDevices" boot "$A"
 xcrun simctl --set "$R/ProtectedDevices" shutdown "$A"
@@ -537,9 +539,12 @@ The rehearsal passes only if all of these hold:
    "$R/ProtectedDevices" delete A` from the shell exits 77.
 6. The cloned member holds A's marker file, boots (`init` slims it), and keeps
    the marker after its first boot; A's folder does not change.
-7. The free space shown by `df -h ~` is at least twice the size of the two
-   real folders (a copy plus a tarball each), and `xattr -lr` of the copy
-   matches the original's.
+7. The dry run says "would clone" for every copy and backup, the move logs
+   "cloning" and leaves the free space shown by `df -h ~` about where it was,
+   and the copy's extended attributes match the original's once the empty
+   `com.apple.provenance` that macOS adds to copies is left out. Clones need no
+   free space beyond a little for new metadata; only a full copy (across
+   volumes) needs the folders' size plus 1 GiB, which `sim-lease` checks first.
 8. Not covered: the real undo, in which a folder placed in the open default
    set is listed after a real CoreSimulatorService restart. The rehearsal uses
    a new set in its place. That matters only if an undo is ever needed;
@@ -561,6 +566,17 @@ sim-lease protect-migrate --dry-run
 sim-lease protect-migrate
 ```
 
+Copies and backups are APFS clones (`cp -c`, which keeps extended
+attributes, ACLs and file flags): on one volume they share the original's
+blocks and take next to no space, however large the simulator: on a Mac, a
+simulator folder of about 218 MiB cloned for under 100 KiB, where a full copy
+took the whole 218 MiB. Only when a set or the backup folder is on another volume is a full
+copy made (with `ditto`), and a backup is then a tarball. Before copying
+anything, `sim-lease` adds up what the full copies would need on each volume
+and stops, changing nothing, unless that much plus 1 GiB is free. The dry run
+says, for each copy and backup, whether it would clone or copy in full, and
+whether the full copies fit.
+
 `protect-migrate` handles each protected UDID found in the default set:
 
 1. It refuses before changing anything if one of them is not `Shutdown`, or
@@ -568,12 +584,11 @@ sim-lease protect-migrate
    remove the other by hand). If the protected set's path exists and holds
    anything but its index (`device_set.plist`) and a `.DS_Store`, it refuses
    too; an empty one (left by an undo) is replaced.
-2. It copies each device folder into a new staging set (with `ditto`, which
-   keeps extended attributes, ACLs and file flags) and checks that the
+2. It copies each device folder into a new staging set and checks that the
    staging set lists each copy with the original's name, runtime, device type
-   and state. On a mismatch it removes the staging set and stops.
-3. It writes a backup tarball of each original folder to
-   `SIM_LEASE_BACKUP_DIR` (default
+   and state, and that the copy holds the same files. On a mismatch it removes
+   the staging set and stops.
+3. It backs up each original folder in `SIM_LEASE_BACKUP_DIR` (default
    `~/Library/Developer/CoreSimulator/sim-lease-backups`) and prints its path.
    If a backup fails, it removes the staging set and stops.
 4. It checks once more that each original is still shut down (someone may
@@ -640,8 +655,8 @@ sim-lease init --device duo --clone-from E1C0D127-94F5-4FF6-B9D8-400507B67947
 
 For each missing member, `init` creates it in the default set with
 `simctl create`, with the base's device type and runtime, so the service
-lists it at once under a new UDID. It copies the base's data folder (with
-`ditto`), checks that the member lists with its name, the base's type and
+lists it at once under a new UDID. It copies the base's data folder (a clone,
+or a full copy if it fits, as above), checks that the member lists with its name, the base's type and
 runtime, and `Shutdown`, checks that the copy holds the same files as the
 base's, and only then puts the copy in place of the member's data folder. If
 a check fails, it deletes the member and stops. It works on the real default
@@ -682,9 +697,10 @@ rules out creating them anew. `protect-undo` therefore takes two runs:
 The guard keeps refusing their UDIDs in the default set, as before the move.
 The empty protected set directory stays; a later `protect-migrate` replaces
 it, but needs another restart first, as the service still has that path
-open. A backup tarball holds one device folder: to restore it by hand, shut
-every simulator down, extract it into the set's directory with
-`tar -xzf FILE -C SET_DIRECTORY`, restart CoreSimulatorService, and check
+open. A backup holds one device folder, as a folder (a clone) or as a tarball.
+To restore one by hand, shut every simulator down, put it back into the set's
+directory under its UDID (`cp -c -R -p BACKUP SET_DIRECTORY/UDID`, or
+`tar -xzf FILE -C SET_DIRECTORY`), restart CoreSimulatorService, and check
 `xcrun simctl --set SET_DIRECTORY list devices`.
 
 External programs that do not use `sim-lease` can still boot a simulator after
@@ -737,7 +753,7 @@ the selected pool only.
 | `SIM_LEASE_PROTECTED_UDIDS` | Empty | Additional comma- or space-separated protected UDIDs; built-ins always remain |
 | `SIM_LEASE_PROTECTED_SET` | `~/Library/Developer/CoreSimulator/ProtectedDevices` | The protected simulators' device set |
 | `SIM_LEASE_DEFAULT_SET` | `~/Library/Developer/CoreSimulator/Devices` | The default device set, as `protect-migrate`, `protect-undo` and `--clone-from` address it; only for tests |
-| `SIM_LEASE_BACKUP_DIR` | `~/Library/Developer/CoreSimulator/sim-lease-backups` | Where `protect-migrate` and `protect-undo` write a tarball of each device folder they move |
+| `SIM_LEASE_BACKUP_DIR` | `~/Library/Developer/CoreSimulator/sim-lease-backups` | Where `protect-migrate` and `protect-undo` back up each device folder they move: a clone of it on the same volume, else a tarball |
 | `SIMSLIM_BOOT_TIMEOUT` | `10m` (upstream) | Optional timeout for `simslim on` during `init` |
 | `SIMSLIM_SPAWN_TIMEOUT` | `2m` (upstream) | Optional per-launchd-transition timeout during `init` |
 
