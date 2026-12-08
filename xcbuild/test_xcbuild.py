@@ -36,6 +36,17 @@ class Settings(unittest.TestCase):
         self.assertEqual(s.words("OTHER_CPLUSPLUSFLAGS"), ["-DA", "-DB", "-DC"])
         self.assertEqual(s.get("CODE"), "dev")
 
+    def test_conditional_inherits_plain_of_same_layer(self):
+        # CocoaPods' expo-dev-launcher xcconfig: the Debug value adds to the plain one above it
+        s = x.Settings({"sdk": "iphonesimulator27.0", "arch": "arm64", "config": "Debug"})
+        s.layer_dict({"OTHER_SWIFT_FLAGS": "-D BASE"})
+        s.layer([("OTHER_SWIFT_FLAGS", "", "$(inherited) -D COCOAPODS -Xcc -fmodule-map-file=a.modulemap"),
+                 ("OTHER_SWIFT_FLAGS", "[config=*Debug*]", "$(inherited) -DINSPECTOR"),
+                 ("ONLY_COND", "[config=*Debug*]", "$(inherited) -x")])
+        self.assertEqual(s.words("OTHER_SWIFT_FLAGS"),
+                         ["-D", "BASE", "-D", "COCOAPODS", "-Xcc", "-fmodule-map-file=a.modulemap", "-DINSPECTOR"])
+        self.assertEqual(s.get("ONLY_COND"), " -x")
+
     def test_expansion_and_modifiers(self):
         s = x.Settings({})
         s.layer_dict({"PRODUCT_NAME": "My App-1", "ROOT": "/r", "P": "${ROOT}/$(PRODUCT_NAME:rfc1034identifier)",

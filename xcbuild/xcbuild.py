@@ -107,7 +107,8 @@ def as_str(v):
     return "" if v is None else str(v)
 
 class Settings:
-    """Layered build settings; $(inherited) refers to the layer below."""
+    """Layered build settings; $(inherited) refers to the layer below (for a conditional
+    value, to the plain value of its own layer if there is one)."""
 
     def __init__(self, ctx):
         self.ctx = ctx          # condition context: sdk, arch, config
@@ -118,19 +119,23 @@ class Settings:
         base = dict(self.vals)
         new = {}
         conds = []
+        done = set()
         for k, cond, v in items:
             if cond:
                 conds.append((k, cond, v))
             else:
                 new[k] = v
-        for k, cond, v in conds:  # conditional values win over plain ones
-            if cond_ok(cond, self.ctx):
-                new[k] = v
+        def sub(v, inh):
+            return re.sub(r'\$\(inherited\)|\$\{inherited\}', lambda _: inh, as_str(v))
         for k, v in new.items():
-            v = as_str(v)
-            inh = base.get(k, "")
-            v = re.sub(r'\$\(inherited\)|\$\{inherited\}', lambda _: inh, v)
-            self.vals[k] = v
+            self.vals[k] = sub(v, base.get(k, ""))
+        # Conditional values win over plain ones. As in Xcode, their $(inherited) is the value
+        # below them: the plain one of this layer if it has one (CocoaPods writes
+        # `X = $(inherited) -a` and `X[config=*Debug*] = $(inherited) -b` in one xcconfig).
+        for k, cond, v in conds:
+            if cond_ok(cond, self.ctx):
+                self.vals[k] = sub(v, self.vals.get(k, "") if k in new or k in done else base.get(k, ""))
+                done.add(k)
 
     def layer_dict(self, d):
         items = []
