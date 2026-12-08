@@ -314,7 +314,7 @@ fi
 # FAKE_CLONE_COSTS: the "clone" takes as much space as a full copy (a silent
 # fallback), as the stubbed df then reports.
 if [[ -n ${FAKE_CLONE_COSTS:-} ]]; then
-  used=$(du -sk "$dst")
+  used=$(du -sk --apparent-size "$dst")
   echo "${used%%[[:space:]]*}" >>"$FAKE/df-consumed"
 fi
 SH
@@ -598,6 +598,7 @@ else
   # without saying so): stop, keep the original.
   B6=$(xcrun simctl --set "$S/Devices" create clone-costs "$IPHONE_TYPE" "$IPHONE_RUNTIME")
   head -c $((80 * 1048576)) /dev/urandom >"$S/Devices/$B6/data/blob"
+  sync # ZFS, for one, reports new blocks to du only once they are written out
   : >"$FAKE/df-consumed"
   run_cmd env FAKE_REFLINK=1 FAKE_CLONE_COSTS=1 FAKE_DF_FREE_KIB=$((100 * 1048576)) SIM_LEASE_DEFAULT_SET="$S/Devices" \
     SIM_LEASE_PROTECTED_SET="$S/Protected6" SIM_LEASE_BACKUP_DIR="$S/backups6" \

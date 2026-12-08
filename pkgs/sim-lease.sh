@@ -300,6 +300,13 @@ free_kib() {
   printf '%s\n' "$avail"
 }
 
+# used_kib PATH: the KiB that PATH takes on disk.
+used_kib() {
+  local out
+  out=$(du -sk "$1") || return 1
+  printf '%s\n' "${out%%[[:space:]]*}"
+}
+
 # size_kib PATH: the apparent size of PATH in KiB, what a full copy may need.
 size_kib() {
   local out
@@ -371,15 +378,26 @@ plan_copies() {
 # extended attributes, ACLs and file flags (GNU cp -pR would drop them on
 # macOS): a clone where possible, else a full copy (ditto on macOS).
 copy_device_folder() {
-  local src=$1 dst=$2
+  local src=$1 dst=$2 before after used
   if can_clone "$src" "${dst%/*}"; then
     log "cloning $src (no extra space)"
+    before=$(free_kib "${dst%/*}")
     if [[ ${OSTYPE:-} == darwin* ]]; then
-      /bin/cp -c -R -p "$src" "$dst"
+      /bin/cp -c -R -p "$src" "$dst" || return
     else
-      cp -a --reflink=always "$src" "$dst"
+      cp -a --reflink=always "$src" "$dst" || return
     fi
-    return
+    # cp -c falls back to a full copy without saying so: a clone that took
+    # about the folder's size in free space was not one. (Small folders are
+    # left out: other writers make the difference noise.)
+    after=$(free_kib "${dst%/*}")
+    used=$(used_kib "$src")
+    if ((used >= 65536 && before - after > used / 2)); then
+      rm -rf "${dst:?}"
+      log "error: the copy of $src took $(gib $((before - after))) GiB of free space, so it was not a clone (the filesystem copied it in full); removed it"
+      return 1
+    fi
+    return 0
   fi
   log "copying $src in full"
   if [[ ${OSTYPE:-} == darwin* ]]; then
@@ -449,6 +467,12 @@ clone_from_protected() {
   runtime=$(set_device_field "$PROTECTED_SET" "$source" runtime)
   type=$(set_device_field "$PROTECTED_SET" "$source" deviceType)
   [[ -n $runtime && -n $type ]] || die "the protected set lists $source without a runtime or device type"
+  # A member of another type or runtime would be left behind, and every later
+  # init for this prefix would refuse it.
+  [[ $type == "$DEVICE_TYPE" ]] ||
+    die "$source has device type $type, but this pool uses $DEVICE_TYPE; choose the matching --device or prefix. Nothing was created"
+  [[ $runtime == "$RUNTIME" ]] ||
+    die "$source has runtime $runtime, but this pool uses $RUNTIME; pass --runtime $runtime. Nothing was created"
   if [[ -d $base/data ]]; then
     plan_copies "$base/data" "$DEFAULT_SET" || die "stopping before creating $name; nothing was changed"
   fi

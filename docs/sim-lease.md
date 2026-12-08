@@ -570,12 +570,15 @@ Copies and backups are APFS clones (`cp -c`, which keeps extended
 attributes, ACLs and file flags): on one volume they share the original's
 blocks and take next to no space, however large the simulator: on a Mac, a
 simulator folder of about 218 MiB cloned for under 100 KiB, where a full copy
-took the whole 218 MiB. Only when a set or the backup folder is on another volume is a full
-copy made (with `ditto`), and a backup is then a tarball. Before copying
-anything, `sim-lease` adds up what the full copies would need on each volume
-and stops, changing nothing, unless that much plus 1 GiB is free. The dry run
-says, for each copy and backup, whether it would clone or copy in full, and
-whether the full copies fit.
+took the whole 218 MiB. As `cp -c` falls back to a full copy without saying
+so, `sim-lease` checks the free space after each clone of a folder of 64 MiB
+or more, and stops if it dropped by more than half the folder's size. Only
+when a set or the backup folder is on another volume is a full copy made
+(with `ditto`), and a backup is then a tarball. Before copying anything,
+`sim-lease` adds up what the full copies and tarballs would need on each
+volume and stops, changing nothing, unless that much plus 1 GiB is free. The
+dry run says, for each copy and backup, whether it would clone or copy in
+full, and whether the full copies fit.
 
 `protect-migrate` handles each protected UDID found in the default set:
 
@@ -662,9 +665,10 @@ base's, and only then puts the copy in place of the member's data folder. If
 a check fails, it deletes the member and stops. It works on the real default
 set, as `init` does, so it refuses while `SIM_LEASE_DEFAULT_SET` is set.
 Then it slims, cleans and shuts the member down as usual. The base must be
-shut down; it is only read, and the protected set is not changed. The member
-must match the pool's device type and runtime, so pass `--runtime` if the base
-uses an older runtime than the newest installed one. Members that already
+shut down; it is only read, and the protected set is not changed. The base's
+device type and runtime must be the pool's: `init` checks that before it
+creates anything, so pass `--runtime` if the base uses an older runtime than
+the newest installed one, and `--device duo` for a Duo base. Members that already
 exist are reused, and `--clone-from` does not apply to them. To rebuild one
 from the base, delete its UDID first (see [Undo](#undo)).
 
