@@ -374,6 +374,23 @@ class CopyFiles(unittest.TestCase):
             s = b.settings(t)
             self.assertEqual((s.get("WRAPPER_NAME"), s.get("PRODUCT_BUNDLE_PACKAGE_TYPE")), ("Ext.appex", "XPC!"))
 
+    def test_extension_api_only_default(self):
+        # Xcode's app extension product type turns APPLICATION_EXTENSION_API_ONLY on; the app
+        # and other targets leave it unset, and a target's own NO wins over the default
+        with tempfile.TemporaryDirectory() as root:
+            b = make_build(root, {}, [])
+            lib = b.targets["Lib"]
+            ext = dict(lib, name="Ext", type="com.apple.product-type.app-extension")
+            app = dict(lib, name="App", type="com.apple.product-type.application")
+            self.assertEqual(b.settings(ext).get("APPLICATION_EXTENSION_API_ONLY"), "YES")
+            self.assertNotIn("APPLICATION_EXTENSION_API_ONLY", b.settings(app).vals)
+            self.assertNotIn("APPLICATION_EXTENSION_API_ONLY", b.settings(lib).vals)
+            self.assertNotIn("-fapplication-extension", b.clang_flags(app, b.settings(app), "objective-c"))
+            self.assertIn("-fapplication-extension", b.clang_flags(ext, b.settings(ext), "objective-c"))
+            own = {k: v for k, v in ext.items() if k != "_s"}
+            own.update(name="Own", config={"settings": {"APPLICATION_EXTENSION_API_ONLY": "NO"}})
+            self.assertEqual(b.settings(own).get("APPLICATION_EXTENSION_API_ONLY"), "NO")
+
 
 class Xcrun(unittest.TestCase):
     """xcrun [--sdk X] clang: the SDK's target and sysroot unless the command gives them. The SDK
@@ -517,6 +534,26 @@ class CaseAliases(unittest.TestCase):
             self.assertEqual(flags[-1][:2], "-F")
             self.assertEqual(os.listdir(d), ["openssl.framework"])
             self.assertTrue(os.path.isdir(os.path.join(d, "openssl.framework", "Headers")))
+
+    def test_framework_copied_in_mid_build(self):
+        # a pod's script phase copies OpenSSL.framework into its XCFrameworkIntermediates
+        # directory after an earlier target was compiled with the same search paths: the
+        # next target still gets its alias, even within the same file system timestamp tick
+        with tempfile.TemporaryDirectory() as root:
+            fw = os.path.join(root, "fw")
+            os.makedirs(os.path.join(fw, "other.framework"))
+            b = make_build(root, {"FRAMEWORK_SEARCH_PATHS": fw}, [])
+            lib = b.targets["Lib"]
+            self.assertFalse(any(f.startswith("-F") and "FrameworkCaseAliases" in f
+                                 for f in b.search_flags(lib, b.settings(lib))))
+            before = os.stat(fw).st_mtime_ns
+            os.makedirs(os.path.join(fw, "OpenSSL.framework", "Headers"))
+            os.utime(fw, ns=(before, before))  # a copy within the same timestamp tick
+            later = {k: v for k, v in lib.items() if k != "_s"}
+            later["name"] = "Later"
+            flags = b.search_flags(later, b.settings(later))
+            self.assertIn("FrameworkCaseAliases", flags[-1])
+            self.assertEqual(os.listdir(flags[-1][2:]), ["openssl.framework"])
 
 
 def make_app_build(root, platform, app_settings=None, ext_settings=None):

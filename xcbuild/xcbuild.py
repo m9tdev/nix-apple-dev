@@ -928,12 +928,14 @@ class Build:
         """<openssl/crypto.h> finds OpenSSL.framework on macOS (its file system ignores case).
         A framework directory searched last, with a lowercase link to each framework in the
         search paths whose name has capitals and that no search path has in lowercase."""
-        # the same search paths with the same contents (a directory's mtime changes when an
-        # entry is added or removed): the same aliases as for an earlier target
+        # the same search paths holding the same frameworks: the same aliases as for an earlier
+        # target. Keyed on the entries, not the directories' mtimes: a framework copied in
+        # mid-build (a pod's [CP] Copy XCFrameworks) within the same timestamp tick as the
+        # last look would leave the mtime as it was.
         key = []
         for d in dirs:
             try:
-                key.append((d, os.stat(d).st_mtime_ns))
+                key.append((d, tuple(sorted(n for n in os.listdir(d) if n.endswith(".framework")))))
             except OSError:
                 key.append((d, None))
         key = tuple(key)
