@@ -903,10 +903,42 @@ class Build:
         flags += ["-I" + dsd + "/arm64", "-I" + dsd + "/", "-I" + dsd]
         flags += ["-F" + bpd]
         flags += ["-isystem", self.toolchain_include]
+        aliases = self.case_aliases()
+        if aliases:
+            flags += ["-idirafter", aliases]
         for p in s.words("FRAMEWORK_SEARCH_PATHS"):
             for q in expand_recursive(p):
                 flags.append("-F" + q)
         return flags
+
+    def case_aliases(self):
+        """macOS finds <endian.h> as the SDK's Endian.h: its file system ignores case, Linux's
+        doesn't. A directory searched last (-idirafter) with a lowercase link to each of the
+        SDK's top-level headers that has capitals (Endian.h, TargetConditionals.h, ...) and no
+        lowercase file of its own; written once per build directory and SDK."""
+        if getattr(self, "_case_aliases", None) is not None:
+            return self._case_aliases
+        inc = os.path.join(self.sdkroot, "usr/include")
+        out = os.path.join(self.derived, "SDKCaseAliases", hashlib.sha256(
+            os.fsencode(os.path.realpath(inc))).hexdigest()[:12])
+        names = {}
+        if os.path.isdir(inc):
+            have = set(os.listdir(inc))
+            names = {n.lower(): n for n in sorted(have) if n.endswith(".h") and n != n.lower() and n.lower() not in have}
+        if not names:
+            self._case_aliases = ""
+            return ""
+        if not os.path.isdir(out):
+            tmp = out + ".tmp%d" % os.getpid()
+            os.makedirs(tmp)
+            for low, n in names.items():
+                os.symlink(os.path.join(inc, n), os.path.join(tmp, low))
+            try:
+                os.rename(tmp, out)
+            except OSError:  # another build wrote it first
+                shutil.rmtree(tmp, ignore_errors=True)
+        self._case_aliases = out
+        return out
 
     def defines(self, s):
         d = s.words("GCC_PREPROCESSOR_DEFINITIONS")

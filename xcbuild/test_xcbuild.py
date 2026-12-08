@@ -399,6 +399,23 @@ class MacroPlugins(unittest.TestCase):
                              ["-load-plugin-executable", lin + "#M"])
 
 
+class CaseAliases(unittest.TestCase):
+    """<endian.h> finds the SDK's Endian.h, as on macOS's case-insensitive file system."""
+
+    def test_aliases(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_build(root, {}, [])
+            inc = os.path.join(b.sdkroot, "usr/include")
+            os.makedirs(inc)
+            for n in ("Endian.h", "Block.h", "block.h", "stdio.h", "MacTypes.modulemap"):
+                write(os.path.join(inc, n), n)
+            d = b.case_aliases()
+            self.assertEqual(sorted(os.listdir(d)), ["endian.h"])
+            self.assertEqual(read(os.path.join(d, "endian.h")), b"Endian.h")
+            flags = b.search_flags(b.targets["Lib"], b.settings(b.targets["Lib"]))
+            self.assertEqual(flags[flags.index("-idirafter") + 1], d)
+
+
 class Ipconfig(unittest.TestCase):
     """The ipconfig stand-in that gives React Native's Debug builds their dev server host."""
     tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "ipconfig")
