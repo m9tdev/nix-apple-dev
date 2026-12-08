@@ -107,6 +107,10 @@ cmd = ["swift", "build", "--build-system", "native", "--swift-sdk", triple,
        "-Xswiftc", "-Xcc", "-Xswiftc", "-isystem", "-Xswiftc", "-Xcc", "-Xswiftc", inc,
        "-Xswiftc", "-emit-objc-header", "-Xswiftc", "-emit-objc-header-path", "-Xswiftc", header,
        "-Xlinker", "-install_name", "-Xlinker", "@rpath/%s.framework/%s" % (product, product)]
+# the SDK bundle of DEVELOPER_DIR (.../darwin.artifactbundle/Developer), else the registered one
+dev = os.environ.get("DEVELOPER_DIR", "")
+if os.path.basename(os.path.dirname(dev.rstrip("/"))).endswith(".artifactbundle"):
+    cmd += ["--swift-sdks-path", os.path.dirname(os.path.dirname(dev.rstrip("/")))]
 cxx = manifest.get("cxxLanguageStandard")
 if cxx:
     # The Swift importer with swift.org's toolchain loses <math.h> macros (NAN, INFINITY) in
