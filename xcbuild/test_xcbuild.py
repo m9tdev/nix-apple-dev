@@ -347,28 +347,62 @@ class CopyFiles(unittest.TestCase):
 
 
 class Xcrun(unittest.TestCase):
-    """xcrun --sdk X clang: the SDK's target and sysroot unless the command gives them."""
+    """xcrun [--sdk X] clang: the SDK's target and sysroot unless the command gives them. The SDK
+    is --sdk, else $SDKROOT (a name or a path), else iphoneos; only --sdk sets SDKROOT."""
 
-    def run_clang(self, *args):
+    def run_clang(self, *args, env=None):
         with tempfile.TemporaryDirectory() as d:
             dev = os.path.join(d, "Developer")
             os.makedirs(os.path.join(dev, "usr/bin"))
             fake = os.path.join(dev, "usr/bin/clang")
-            write(fake, "#!" + sys.executable + "\nimport sys\nprint(' '.join(sys.argv[1:]))\n")
+            write(fake, "#!" + sys.executable + "\nimport os, sys\n"
+                        "print(' '.join(sys.argv[1:] + ['SDKROOT=' + os.environ.get('SDKROOT', '')]))\n")
             os.chmod(fake, 0o755)
-            env = dict(os.environ, DEVELOPER_DIR=dev)
-            r = subprocess.run([sys.executable, os.path.join(BIN, "xcrun")] + list(args), env=env,
+            e = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
+            e["DEVELOPER_DIR"] = dev
+            e.update({k: v.replace("DEV", dev) for k, v in (env or {}).items()})
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcrun")] + list(args), env=e,
                                capture_output=True, text=True)
             return r.stdout.replace(dev, "DEV").split()
 
+    SIM = "DEV/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk"
+    DEVICE = "DEV/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+
     def test_target_and_sysroot(self):
         out = self.run_clang("--sdk", "iphonesimulator", "clang", "-c", "a.c")
-        self.assertEqual(out[:4], ["-target", "arm64-apple-ios-simulator", "-isysroot",
-                                   "DEV/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk"])
+        self.assertEqual(out[:4], ["-target", "arm64-apple-ios-simulator", "-isysroot", self.SIM])
+        self.assertEqual(out[-1], "SDKROOT=" + self.SIM)
         self.assertNotIn("-fuse-ld=lld", out)  # no link
         out = self.run_clang("--sdk", "macosx", "clang", "-target", "x86_64-apple-macosx", "-dynamiclib", "a.c")
         self.assertEqual(out.count("-target"), 1)
         self.assertIn("x86_64-apple-macosx", out)
+
+    def test_sdkroot_without_sdk(self):
+        # a script phase's xcrun: SDKROOT is the build's SDK, a path; it stays as it is
+        out = self.run_clang("clang", "-c", "a.c", env={"SDKROOT": self.SIM})
+        self.assertEqual(out[:4], ["-target", "arm64-apple-ios-simulator", "-isysroot", self.SIM])
+        self.assertEqual(out[-1], "SDKROOT=" + self.SIM)
+        out = self.run_clang("clang", "-c", "a.c", env={"SDKROOT": "iphonesimulator"})
+        self.assertEqual(out[:4], ["-target", "arm64-apple-ios-simulator", "-isysroot", self.SIM])
+        self.assertEqual(out[-1], "SDKROOT=iphonesimulator")
+        # --sdk wins over SDKROOT and replaces it
+        out = self.run_clang("--sdk", "iphoneos", "clang", "-c", "a.c", env={"SDKROOT": self.SIM})
+        self.assertEqual(out[:4], ["-target", "arm64-apple-ios", "-isysroot", self.DEVICE])
+        self.assertEqual(out[-1], "SDKROOT=" + self.DEVICE)
+        # neither: iphoneos, and no SDKROOT is made up
+        out = self.run_clang("clang", "-c", "a.c")
+        self.assertEqual(out[:4], ["-target", "arm64-apple-ios", "-isysroot", self.DEVICE])
+        self.assertEqual(out[-1], "SDKROOT=")
+
+    def test_show_sdk_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = dict(os.environ, DEVELOPER_DIR=d, SDKROOT="/x/iPhoneSimulator27.0.sdk")
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcrun"), "--show-sdk-path"], env=e,
+                               capture_output=True, text=True)
+            self.assertEqual(r.stdout, "/x/iPhoneSimulator27.0.sdk\n")
+            r = subprocess.run([sys.executable, os.path.join(BIN, "xcrun"), "--show-sdk-path", "--sdk", "macosx"],
+                               env=e, capture_output=True, text=True)
+            self.assertEqual(r.stdout, os.path.join(d, "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk") + "\n")
 
 
 class XcodebuildPackage(unittest.TestCase):
