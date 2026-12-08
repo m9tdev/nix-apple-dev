@@ -140,7 +140,7 @@ case $sub in
             if $bc != "" and .UDID == $bc then .state = "Booted" else . end |
             if $empty != "" and .UDID == $empty then .deviceType = "" else . end) |
           map(select($booted == "" or .state == "Booted")) | group_by(.runtime) |
-          map({key: .[0].runtime, value: map({name, udid: .UDID, state, isAvailable: true,
+          map({key: .[0].runtime, value: map({name, udid: .UDID, state, isAvailable: (.isAvailable // true),
             deviceTypeIdentifier: .deviceType})}) | {devices: from_entries}'
         ;;
       *) echo "unexpected simctl list $*" >&2; exit 99 ;;
@@ -242,6 +242,12 @@ run_cmd() {
   set -e
 }
 
+# by_hand ARG...: `xcrun simctl ARG...` from a shell outside any lease, with
+# the guard first on PATH. Sets OUT and RC.
+by_hand() {
+  run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl "$@"
+}
+
 # expect_refused TEXT WHAT: the last run_cmd failed, saying TEXT.
 expect_refused() {
   [[ $RC -ne 0 ]] || fail "$2 was not refused: $OUT"
@@ -256,6 +262,32 @@ expect_ok() {
 # 1. Before the move, the default set (any xcrun, even by absolute path) sees both.
 default_listed "$GBO" || fail "GBO not in the default set before the move"
 default_listed "$DUO_BASE" || fail "base Duo not in the default set before the move"
+
+# 1b. While the protected sims are still in the default set (before the move,
+#     or after protect-undo), a keyword erase or delete that would reach one
+#     is refused, by hand too, in any case. One that would miss them passes.
+for call in "erase all" "delete all" "delete ALL"; do
+  # shellcheck disable=SC2086 # the call's words
+  by_hand $call
+  [[ $RC -eq 77 ]] || fail "default-set '$call' with protected sims there not refused ($RC): $OUT"
+done
+by_hand erase booted
+[[ $RC -ne 77 ]] || fail "'erase booted' refused though no protected sim is booted: $OUT"
+set_state "$DEFAULT_SET" "$GBO" Booted
+for call in "erase booted" "delete BOOTED"; do
+  # shellcheck disable=SC2086 # the call's words
+  by_hand $call
+  [[ $RC -eq 77 ]] || fail "default-set '$call' with GBO booted not refused ($RC): $OUT"
+done
+set_state "$DEFAULT_SET" "$GBO" Shutdown
+by_hand delete unavailable
+[[ $RC -ne 77 ]] || fail "'delete unavailable' refused though every protected sim is available: $OUT"
+jq '.isAvailable = false' "$DEFAULT_SET/$DUO_BASE/device.plist" >"$TMP/meta" && mv "$TMP/meta" "$DEFAULT_SET/$DUO_BASE/device.plist"
+by_hand delete unavailable
+[[ $RC -eq 77 ]] || fail "'delete unavailable' with the base Duo unavailable not refused ($RC): $OUT"
+jq 'del(.isAvailable)' "$DEFAULT_SET/$DUO_BASE/device.plist" >"$TMP/meta" && mv "$TMP/meta" "$DEFAULT_SET/$DUO_BASE/device.plist"
+[[ -e $DEFAULT_SET/$GBO && -e $DEFAULT_SET/$DUO_BASE ]] || fail "a keyword call removed a protected sim"
+[[ ! -e $FAKE/violations ]] || fail "protected sim touched in the default set: $(cat "$FAKE/violations")"
 
 # 2. Dry run: says what it would do, changes nothing, does not even create the set.
 before=$(snapshot)
@@ -365,13 +397,20 @@ for sub in erase delete; do
   [[ -e $PROTECTED_SET/$GBO ]] || fail "a refused $sub still removed $GBO"
 done
 # A keyword target would include the protected sims: refused on the protected
-# set, by hand too, in any case.
-for call in "delete all" "delete unavailable" "erase all" "erase ALL" "delete UNAVAILABLE"; do
+# set, by hand too, in any case. GBO is booted by hand, so booted names it.
+by_hand --set "$PROTECTED_SET" boot "$GBO"
+[[ $RC -eq 0 ]] || fail "by-hand boot of GBO on the protected set failed: $OUT"
+for call in "delete all" "delete unavailable" "erase all" "erase ALL" "delete UNAVAILABLE" \
+  "erase booted" "delete booted" "delete BOOTED"; do
   # shellcheck disable=SC2086 # the call's words
   run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl --set "$PROTECTED_SET" $call
   [[ $RC -eq 77 ]] || fail "by-hand 'simctl --set PROTECTED $call' not refused ($RC): $OUT"
 done
 [[ -e $PROTECTED_SET/$GBO && -e $PROTECTED_SET/$DUO_BASE ]] || fail "a keyword erase or delete removed a protected sim"
+by_hand --set "$PROTECTED_SET" shutdown "$GBO"
+# With the protected sims moved out, a keyword call on the default set passes.
+by_hand delete all
+[[ $RC -ne 77 ]] || fail "default-set 'delete all' refused though no protected sim is there: $OUT"
 # The default set: protected UDIDs are still refused, for everyone.
 run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl boot "$GBO"
 [[ $RC -eq 77 ]] || fail "default-set boot of a protected UDID not refused ($RC): $OUT"
@@ -517,6 +556,9 @@ for udid in "$GBO" "$DUO_BASE"; do
 done
 run_cmd "$SIM_LEASE" protect-undo
 expect_ok "$GBO is already in the default set" "undo rerun"
+# Back in the default set, they are covered by the keyword rule again.
+by_hand erase all
+[[ $RC -eq 77 ]] || fail "'erase all' after protect-undo not refused ($RC): $OUT"
 [[ ! -e $FAKE/violations ]] || fail "protected sim touched in the default set: $(cat "$FAKE/violations")"
 
 echo 'protected-set test: PASS'
