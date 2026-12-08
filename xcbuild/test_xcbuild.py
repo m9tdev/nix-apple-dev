@@ -123,6 +123,20 @@ class Lipo(unittest.TestCase):
             self.assertEqual(tool("lipo", f, "-verify_arch", "arm64").returncode, 0)
             self.assertEqual(tool("lipo", f, "-verify_arch", "arm64", "x86_64").returncode, 0)
             self.assertNotEqual(tool("lipo", f, "-verify_arch", "arm64", "armv7").returncode, 0)
+            # CocoaPods' embed script: lipo -remove ARCH -output FILE FILE
+            self.assertEqual(tool("lipo", "-remove", "x86_64", "-output", out, f).returncode, 0)
+            self.assertEqual(read(out), arm)
+            self.assertNotEqual(tool("lipo", "-remove", "armv7", "-output", out, f).returncode, 0)
+            i386 = macho(7)
+            three = struct.pack(">II", 0xcafebabe, 3)
+            three += struct.pack(">IIIII", 0x01000007, 3, 4096, len(x86), 12)
+            three += struct.pack(">IIIII", 0x0100000c, 0, 8192, len(arm), 12)
+            three += struct.pack(">IIIII", 7, 3, 12288, len(i386), 12)
+            write(f, three.ljust(4096, b"\0") + x86.ljust(4096, b"\0") + arm.ljust(4096, b"\0") + i386)
+            self.assertEqual(tool("lipo", "-remove", "x86_64", "-output", f, f).returncode, 0)
+            self.assertEqual(tool("lipo", "-archs", f).stdout, "arm64 i386\n")
+            self.assertEqual(tool("lipo", "-thin", "i386", f, "-output", out).returncode, 0)
+            self.assertEqual(read(out), i386)
 
 
 class XcodeVersion(unittest.TestCase):
