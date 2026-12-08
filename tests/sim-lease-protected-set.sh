@@ -306,8 +306,39 @@ case ${FAKE_REFLINK:-} in
   *) "$REAL_CP" "$@" || exit ;;
 esac
 echo "$*" >>"$FAKE/reflinks"
+dst=${args[-1]}
+# FAKE_REFLINK_DROP_UNDER: a clone made under that folder loses its data/marker.
+if [[ -n ${FAKE_REFLINK_DROP_UNDER:-} && $dst == "$FAKE_REFLINK_DROP_UNDER"/* ]]; then
+  find "$dst" -name marker -delete
+fi
+# FAKE_CLONE_COSTS: the "clone" takes as much space as a full copy (a silent
+# fallback), as the stubbed df then reports.
+if [[ -n ${FAKE_CLONE_COSTS:-} ]]; then
+  used=$(du -sk "$dst")
+  echo "${used%%[[:space:]]*}" >>"$FAKE/df-consumed"
+fi
 SH
-chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim" "$TMP/stub/xcrun" "$TMP/bin/cp"
+# df reporting FAKE_DF_FREE_KIB KiB free (less what FAKE_CLONE_COSTS consumed)
+# on every filesystem, when set. Each call is logged in $FAKE/df-calls.
+REAL_DF=$(command -v df)
+export REAL_DF
+cat >"$TMP/bin/df" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE/df-calls"
+out=$("$REAL_DF" "$@") || exit
+if [[ -z ${FAKE_DF_FREE_KIB:-} ]]; then
+  printf '%s\n' "$out"
+  exit 0
+fi
+consumed=0
+if [[ -f $FAKE/df-consumed ]]; then
+  while read -r kib; do consumed=$((consumed + kib)); done <"$FAKE/df-consumed"
+fi
+read -r fs blocks used _ capacity mount_point <<<"$(tail -n 1 <<<"$out")"
+printf '%s\n%s %s %s %s %s %s\n' "$(head -n 1 <<<"$out")" "$fs" "$blocks" "$used" \
+  "$((FAKE_DF_FREE_KIB - consumed))" "$capacity" "$mount_point"
+SH
+chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim" "$TMP/stub/xcrun" "$TMP/bin/cp" "$TMP/bin/df"
 export FAKE_BIN=$TMP/bin
 export IPHONE_RUNTIME DUO_RUNTIME IPHONE_TYPE DUO_TYPE
 # The fake is the "real" xcrun (as /usr/bin/xcrun); the guard goes in front
@@ -527,6 +558,55 @@ else
   backup=$(sed -n "s/^sim-lease: backup of $A3: //p" <<<"$OUT")
   { [[ $backup == *.tar.gz ]] && tar -tzf "$backup" | grep -qx "$A3/data/marker"; } ||
     fail "a migrate that cannot clone did not back up as a tarball: $OUT"
+
+  # The sums, with df stubbed to report a chosen free space. With no clone
+  # possible, a copy and a tarball of the same size land on one volume, and
+  # 1 GiB must be left over.
+  B4=$(xcrun simctl --set "$S/Devices" create space-sum "$IPHONE_TYPE" "$IPHONE_RUNTIME")
+  truncate -s 600M "$S/Devices/$B4/data/big"
+  echo 'data of space-sum' >"$S/Devices/$B4/data/marker"
+  size=$(du -sk --apparent-size "$S/Devices/$B4")
+  size=${size%%[[:space:]]*}
+  sum_run() {
+    : >"$FAKE/df-calls"
+    run_cmd env FAKE_REFLINK=0 FAKE_DF_FREE_KIB="$1" SIM_LEASE_DEFAULT_SET="$S/Devices" \
+      SIM_LEASE_PROTECTED_SET="$S/Protected4" SIM_LEASE_BACKUP_DIR="$S/backups4" \
+      SIM_LEASE_PROTECTED_UDIDS="$B4" "$SIM_LEASE" protect-migrate
+    [[ -s $FAKE/df-calls ]] || fail "sim-lease did not use the stubbed df"
+  }
+  sum_run $((size + 1048576 + size / 2))
+  expect_refused "not enough free space" "a copy that fits with a backup that does not"
+  listed "$S/Devices" "$B4" || fail "a refused migrate moved the sim"
+  sum_run $((2 * size + 524288))
+  expect_refused "not enough free space" "a copy and backup that fit without 1 GiB to spare"
+  listed "$S/Devices" "$B4" || fail "a refused migrate moved the sim"
+  sum_run $((2 * size + 1048576 + 65536))
+  [[ $RC -eq 0 ]] || fail "a copy and backup that fit with 1 GiB to spare failed: $OUT"
+  listed "$S/Protected4" "$B4" || fail "a copy and backup that fit did not move the sim"
+
+  # A clone backup that lost a file: stop, keep the original, leave no backup.
+  B5=$(xcrun simctl --set "$S/Devices" create clone-backup "$IPHONE_TYPE" "$IPHONE_RUNTIME")
+  echo 'data of clone-backup' >"$S/Devices/$B5/data/marker"
+  run_cmd env FAKE_REFLINK=1 FAKE_REFLINK_DROP_UNDER="$S/backups5" SIM_LEASE_DEFAULT_SET="$S/Devices" \
+    SIM_LEASE_PROTECTED_SET="$S/Protected5" SIM_LEASE_BACKUP_DIR="$S/backups5" \
+    SIM_LEASE_PROTECTED_UDIDS="$B5" "$SIM_LEASE" protect-migrate
+  expect_refused "cannot back up $B5" "a clone backup that lost a file"
+  listed "$S/Devices" "$B5" || fail "a migrate with a bad backup moved the sim"
+  [[ -z $(find "$S/backups5" -mindepth 1 2>/dev/null) ]] || fail "a bad clone backup was left behind"
+
+  # A "clone" that took as much space as a full copy (cp -c falling back
+  # without saying so): stop, keep the original.
+  B6=$(xcrun simctl --set "$S/Devices" create clone-costs "$IPHONE_TYPE" "$IPHONE_RUNTIME")
+  head -c $((80 * 1048576)) /dev/urandom >"$S/Devices/$B6/data/blob"
+  : >"$FAKE/df-consumed"
+  run_cmd env FAKE_REFLINK=1 FAKE_CLONE_COSTS=1 FAKE_DF_FREE_KIB=$((100 * 1048576)) SIM_LEASE_DEFAULT_SET="$S/Devices" \
+    SIM_LEASE_PROTECTED_SET="$S/Protected6" SIM_LEASE_BACKUP_DIR="$S/backups6" \
+    SIM_LEASE_PROTECTED_UDIDS="$B6" "$SIM_LEASE" protect-migrate
+  expect_refused "not a clone" "a clone that took the space of a full copy"
+  listed "$S/Devices" "$B6" || fail "a migrate whose clone was a full copy moved the sim"
+  [[ ! -e $S/Protected6 && -z $(find "$S" -maxdepth 1 -name '.sim-lease-staging.*') ]] ||
+    fail "a migrate whose clone was a full copy left a copy behind"
+  rm -f "$FAKE/df-consumed"
 fi
 rm -rf "$S"
 
@@ -855,6 +935,21 @@ no_duo_member || fail "a clone that does not list as expected was kept"
 run_cmd env FAKE_CREATE_PRINTS="$GBO" "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE"
 expect_refused "a protected UDID" "a create that printed a protected UDID"
 listed "$PROTECTED_SET" "$GBO" || fail "a create that printed a protected UDID changed $GBO"
+# A base whose device type or runtime is not the pool's: refuse before
+# creating anything, so no wrong member is left behind for the next init.
+run_cmd env SIM_LEASE_PREFIX=pool-mismatch- "$SIM_LEASE" init --pool-size 1 --clone-from "$DUO_BASE"
+expect_refused "device type" "a clone of a Duo base into the iPhone pool"
+! xcrun simctl list devices --json | jq -e 'any(.devices[][]; .name == "pool-mismatch-iphone-1")' >/dev/null ||
+  fail "a refused clone left a member behind"
+SPARE2=66666666-6666-4666-8666-666666666666
+add_device "$PROTECTED_SET" "$SPARE2" "spare with another runtime" "$IPHONE_TYPE" "$DUO_RUNTIME"
+fake_restart
+run_cmd env SIM_LEASE_PREFIX=pool-mismatch- "$SIM_LEASE" init --pool-size 1 --clone-from "$SPARE2"
+expect_refused "runtime" "a clone of a base with another runtime"
+! xcrun simctl list devices --json | jq -e 'any(.devices[][]; .name == "pool-mismatch-iphone-1")' >/dev/null ||
+  fail "a refused clone left a member behind"
+rm -rf "${PROTECTED_SET:?}/$SPARE2"
+fake_restart
 # The base's data cannot be cloned and a full copy would not fit: refuse
 # before creating the member. (Where cloning works natively, as on a Mac,
 # FAKE_REFLINK has no effect and this is skipped.)
