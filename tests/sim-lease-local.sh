@@ -16,13 +16,14 @@ cat >"$TMP/simslim" <<'SH'
 #!/usr/bin/env bash
 exec "${FAKE_SIMSLIM:?simslim is not stubbed in this test}" "$@"
 SH
-# The xcrun/simctl guard shims, next to sim-lease as in the package's bin.
+# The xcrun/simctl/xcodebuild guard shims, next to sim-lease as in the package's bin.
 {
   printf '#!/usr/bin/env bash\n# sim-lease-guard: shim for xcrun and simctl\nJQ=jq\n'
   cat "$ROOT/pkgs/sim-lease-protected.sh" "$ROOT/pkgs/sim-lease-guard.sh"
 } >"$TMP/sim-lease-guard"
 ln -s sim-lease-guard "$TMP/xcrun"
 ln -s sim-lease-guard "$TMP/simctl"
+ln -s sim-lease-guard "$TMP/xcodebuild"
 {
   printf '#!/usr/bin/env bash\nset -o errexit -o nounset -o pipefail\n'
   printf 'SIMSLIM=%q\nreadonly SIMSLIM\n' "$TMP/simslim"

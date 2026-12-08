@@ -13,8 +13,10 @@ booting another simulator for every job:
   shuts down the simulator afterwards;
 - stale leases are recovered through device-lock ownership; PID liveness is
   diagnostic and used for the `STALE` status label, not for mutation safety;
-- `xcrun` and `simctl` guard shims refuse simctl calls on a leased simulator
-  from outside its lease, except for argent's daemon working for that lease
+- `xcrun`, `simctl` and `xcodebuild` guard shims refuse simctl calls and
+  xcodebuild destinations on a leased simulator from outside its lease, except
+  for argent's daemon working for that lease, and refuse every call naming a
+  protected simulator
   (see [Guard against use outside a lease](#guard-against-use-outside-a-lease)).
 
 The tool is a plain Bash CLI. It does not depend on a particular CI system or
@@ -28,7 +30,7 @@ installed iOS Simulator runtime are required.
 nix run github:m9tdev/nix-apple-dev#sim-lease -- --help
 
 # Or install it in the user's Nix profile: this adds sim-lease and the
-# xcrun/simctl guard shims, which then guard every shell of that user.
+# xcrun/simctl/xcodebuild guard shims, which then guard every shell of that user.
 nix profile install github:m9tdev/nix-apple-dev#sim-lease
 ```
 
@@ -165,11 +167,18 @@ script has no simulator-delete command and never deletes a simulator or runtime.
 A pool simulator belongs to its lease while the lease runs. A process outside
 it, for example a helper of a session whose own lease is still queued, or a
 script that read a UDID saved by an earlier lease, must not install apps on it,
-send it input, or shut it down. The package therefore ships two shims next to
-`sim-lease`: `bin/xcrun` and `bin/simctl` (`simctl ARGS` runs `xcrun simctl
-ARGS`). Each `run` gives its lease a random token, stores it in the lease record
-under `$SIM_LEASE_STATE_DIR`, and exports it to its command as
-`SIM_LEASE_TOKEN`. While any lease is live, a simctl call through a shim:
+send it input, build onto it, or shut it down. The package therefore ships
+three shims next to `sim-lease`: `bin/xcrun`, `bin/simctl` (`simctl ARGS` runs
+`xcrun simctl ARGS`) and `bin/xcodebuild`. Each `run` gives its lease a random
+token, stores it in the lease record under `$SIM_LEASE_STATE_DIR`, and exports
+it to its command as `SIM_LEASE_TOKEN`.
+
+Whether or not a lease is live, a simctl call or xcodebuild destination that
+names a [protected simulator](#protected-non-pool-udids), by UDID (any case)
+or by name, fails with exit status 77, from any process, lease holders
+included.
+
+While any lease is live, a simctl call through a shim:
 
 - on a leased UDID (any case) or pool name, without that lease's token, fails
   with exit status 77 and a message naming the sim, the holder PID and the
@@ -180,13 +189,22 @@ under `$SIM_LEASE_STATE_DIR`, and exports it to its command as
   `simctl list` (where `booted` is a filter), simulators outside the pool, free
   pool members, and everything when no lease is live are not affected.
 
+`xcodebuild` (run directly, or as `xcrun xcodebuild`) is checked the same way
+by its `-destination` specifiers (`-destination SPEC` or `-destination=SPEC`):
+an `id=` naming a leased UDID, or a `name=` naming a leased pool sim, without
+that lease's token, fails with exit status 77. A destination without a device
+(`generic/platform=iOS`), other simulators, and every other xcodebuild call
+pass unchanged to the next `xcodebuild` on `PATH`. Inside a lease, build and
+test with `-destination "platform=iOS Simulator,id=$SIM_UDID"`.
+
 ```text
 sim-lease-guard: refusing 'simctl install 11111111-…': pool-iphone-1 (11111111-…) is leased to sim-lease PID 4242 since 2026-01-01T00:00:00Z, and this process does not hold that lease.
 sim-lease-guard: use a pool simulator only inside 'sim-lease run -- COMMAND', through the SIM_UDID it exports; a UDID saved by an earlier lease is stale.
 ```
 
 Refusals are appended to `$SIM_LEASE_STATE_DIR/guard.log`, and when a lease
-ends `sim-lease` warns how many calls on its sim were refused.
+ends `sim-lease` warns how many calls (simctl and xcodebuild) on its sim were
+refused.
 
 ### Argent's daemon
 
@@ -287,10 +305,14 @@ is installed in the user's Nix profile and that profile's `bin` comes before
 `type -a xcrun`). They pass everything else to the next `xcrun` on `PATH`,
 skipping themselves. They do **not** see:
 
-- `/usr/bin/xcrun`, or `simctl` inside Xcode, called by absolute path;
+- `/usr/bin/xcrun`, `/usr/bin/xcodebuild`, or `simctl` inside Xcode, called
+  by absolute path. A shim found through `PATH` cannot see a call that does not
+  search `PATH`, so this cannot be closed here; the protected simulators and
+  leased sims are open to such a call;
+- an `xcodebuild` run that picks a simulator on its own (no `-destination`, or
+  one without `id=` or `name=`, such as `platform=iOS Simulator,OS=latest`);
 - tools that talk to CoreSimulator directly rather than through `simctl`, such
-  as `xcodebuild -destination id=…`, Xcode, Simulator.app, or input tools that
-  use Apple's private frameworks;
+  as Xcode, Simulator.app, or input tools that use Apple's private frameworks;
 - a determined caller: every process of the same macOS user can read the lease
   record, token included. The guard prevents mistakes, not misuse.
 
@@ -313,6 +335,13 @@ A protected UDID is never booted, shut down, wiped, erased, slimmed, or deleted.
 Booted/orphan reports label it `protected` rather than `external/orphan`.
 `init`, `run`, orphan cleanup, and `undo` all enforce this boundary.
 
+The guard shims enforce it for other programs too: any simctl call or
+xcodebuild destination that names a protected UDID (any case), or the name of
+a built-in protected sim (`GBO Wallet VM-test`, `iPhone Duo`), fails with exit
+status 77, with or without a live lease. The pooled iPhone Duo
+(`pool-duo-N`, `--device duo`) is a pool member and is not affected. Like
+every guard check, this covers only calls that find the shims on `PATH`.
+
 Add more entries for one invocation with a comma- or space-separated list:
 
 ```sh
@@ -320,7 +349,10 @@ SIM_LEASE_PROTECTED_UDIDS='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA,BBBBBBBB-BBBB-BB
   sim-lease status
 ```
 
-The variable is additive and cannot remove built-in protections. For a permanent
+The variable is additive and cannot remove built-in protections. The guard
+shims read it from the environment of the process that calls them, so it
+protects more UDIDs there only where it is set; names are protected only for
+the built-in entries. For a permanent
 site list, add full UDIDs to `PROTECTED_UDIDS` in
 `pkgs/sim-lease-protected.sh` (shared by `sim-lease` and its guard shims) and
 rebuild. Find a device's full UDID with

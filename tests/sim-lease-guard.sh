@@ -59,7 +59,8 @@ fail() {
   exit 1
 }
 
-[[ -x $GUARD/xcrun && -x $GUARD/simctl ]] || fail "no xcrun/simctl guard shims next to $SIM_LEASE"
+[[ -x $GUARD/xcrun && -x $GUARD/simctl && -x $GUARD/xcodebuild ]] ||
+  fail "no xcrun/simctl/xcodebuild guard shims next to $SIM_LEASE"
 
 cat >"$TMP/bin/fake-lib" <<'SH'
 exec 7>>"$FAKE/devices.lock"
