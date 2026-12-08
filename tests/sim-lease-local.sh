@@ -39,6 +39,6 @@ else
   echo 'shellcheck: not installed, skipped'
 fi
 
-for test in protected devices recovery guard; do
+for test in protected devices recovery guard protected-set; do
   bash "$ROOT/tests/sim-lease-$test.sh" "$TMP/sim-lease"
 done
