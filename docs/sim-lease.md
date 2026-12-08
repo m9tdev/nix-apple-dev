@@ -485,7 +485,9 @@ queue lock, so no `init` or `run` lists the sets while they change.
 
 Outside any lease, simctl works on the protected set as usual, except that
 the guard refuses `erase` and `delete` of a protected simulator everywhere, so
-none is wiped by mistake. Pass the set before the subcommand:
+none is wiped by mistake. On the protected set it also refuses `erase` and
+`delete` of the keyword targets `all` and `unavailable` (in any case), which
+would include the protected simulators. Pass the set before the subcommand:
 
 ```sh
 SET=~/Library/Developer/CoreSimulator/ProtectedDevices

@@ -160,6 +160,17 @@ refuse_protected_set() {
   exit 77
 }
 
+# refuse_protected_group SUBCOMMAND TARGET: erase or delete of a keyword target
+# (all, unavailable) on the protected set, which would include its protected
+# simulators. Refused for everyone, lease or not.
+refuse_protected_group() {
+  local subcommand=$1 target=$2
+  record_refusal - "simctl --set (protected device set) $subcommand $target"
+  guard_log "refusing 'simctl --set ... $subcommand $target': on the protected device set, '$target' would $subcommand the protected simulators too."
+  guard_log "name the simulator to $subcommand by UDID; protected simulators are never erased or deleted."
+  exit 77
+}
+
 # is_protected_target TARGET: TARGET names a protected simulator, by UDID (any
 # case) or by name.
 is_protected_target() {
@@ -485,6 +496,15 @@ check_simctl() {
     fi
   done
   ((${#targets[@]} > 0)) || return 0
+  # On the protected set, erase or delete of a keyword target would reach the
+  # protected sims too: refused in any case, lease or not.
+  if ((protected_set)) && [[ $subcommand == erase || $subcommand == delete ]]; then
+    for arg in "${targets[@]}"; do
+      case ${arg,,} in
+        all | unavailable) refuse_protected_group "$subcommand" "$arg" ;;
+      esac
+    done
+  fi
   # Protected sims first, whether or not any lease is live. On the protected
   # set (reached from outside a lease, above) people use them by hand, so
   # only erase and delete stay refused there: none is wiped by mistake.
