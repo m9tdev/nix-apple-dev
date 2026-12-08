@@ -119,9 +119,24 @@ case $sub in
       'devices --json' | 'devices booted --json')
         booted=
         [[ $* == *booted* ]] && booted=1
+        # Test hooks. FAKE_WRONG: the protected set lists that UDID as
+        # Creating, so a copy into it fails verification. FAKE_BOOT_WHEN_COPIED:
+        # the default set lists that UDID as Booted once a copy of it exists in
+        # the protected set, as if someone booted it during the move.
+        wrong='' boot_copied=''
+        if [[ -n ${FAKE_WRONG:-} && -e $SIM_LEASE_PROTECTED_SET && $set_dir -ef $SIM_LEASE_PROTECTED_SET ]]; then
+          wrong=$FAKE_WRONG
+        fi
+        if [[ -n ${FAKE_BOOT_WHEN_COPIED:-} && $set_dir -ef $SIM_LEASE_DEFAULT_SET &&
+          -d $SIM_LEASE_PROTECTED_SET/${FAKE_BOOT_WHEN_COPIED^^} ]]; then
+          boot_copied=$FAKE_BOOT_WHEN_COPIED
+        fi
         shopt -s nullglob
         files=("$set_dir"/*/device.plist)
-        { ((${#files[@]} == 0)) || cat "${files[@]}"; } | jq -s --arg booted "$booted" '
+        { ((${#files[@]} == 0)) || cat "${files[@]}"; } |
+          jq -s --arg booted "$booted" --arg wrong "$wrong" --arg bc "$boot_copied" '
+          map(if $wrong != "" and .UDID == $wrong then .state = "Creating" else . end |
+            if $bc != "" and .UDID == $bc then .state = "Booted" else . end) |
           map(select($booted == "" or .state == "Booted")) | group_by(.runtime) |
           map({key: .[0].runtime, value: map({name, udid: .UDID, state, isAvailable: true,
             deviceTypeIdentifier: .deviceType})}) | {devices: from_entries}'
@@ -149,6 +164,7 @@ case $sub in
   shutdown) need "$1"; set_field "$1" state Shutdown ;;
   bootstatus) need "$1"; [[ $(state_of "$1") == Booted ]] || set_field "$1" state Booted ;;
   delete) need "$1"; rm -rf "${set_dir:?}/${1^^}" ;;
+  erase) need "$1" ;;
   listapps) need "$1"; echo '{"com.apple.mobilesafari": {}}' ;;
   install | launch | openurl | uninstall | keychain | ui | io | spawn | terminate) need "$1" ;;
   *) echo "unexpected simctl $sub $*" >&2; exit 99 ;;
@@ -257,8 +273,47 @@ grep -q "$GBO is Booted" <<<"$OUT" || fail "no clear refusal for a booted sim: $
 [[ ! -d $PROTECTED_SET/$GBO && ! -d $PROTECTED_SET/$DUO_BASE ]] || fail "a refused migrate copied a sim"
 set_state "$DEFAULT_SET" "$GBO" Shutdown
 
+# 3b. Failure paths, each leaving every original in the default set untouched.
+reset_after_failure() {
+  rm -rf "$PROTECTED_SET"
+  [[ -f $DEFAULT_SET/$GBO/data/marker && -f $DEFAULT_SET/$DUO_BASE/data/marker ]] ||
+    fail "$1 lost an original from the default set"
+  [[ ! -e $FAKE/violations ]] || fail "$1 touched a protected sim in the default set"
+}
+# The copy does not verify in the target set: remove the copy, keep the original.
+run_cmd env FAKE_WRONG="$GBO" "$SIM_LEASE" protect-migrate
+[[ $RC -ne 0 ]] || fail "a migrate with a bad copy reported success: $OUT"
+grep -q "not '" <<<"$OUT" || fail "no verify-mismatch message: $OUT"
+[[ ! -e $PROTECTED_SET/$GBO ]] || fail "a mismatched copy of $GBO was kept"
+reset_after_failure "a verify mismatch"
+# Backing up the original fails: remove the copy, keep the original.
+: >"$TMP/notadir"
+run_cmd env SIM_LEASE_BACKUP_DIR="$TMP/notadir/sub" "$SIM_LEASE" protect-migrate
+[[ $RC -ne 0 ]] || fail "a migrate with a failed backup reported success: $OUT"
+grep -q "back up $GBO" <<<"$OUT" || fail "no backup-failure message: $OUT"
+[[ ! -e $PROTECTED_SET/$GBO ]] || fail "a copy was kept after a failed backup"
+[[ -z $(find "$PROTECTED_SET" -name '.*.partial' 2>/dev/null) ]] || fail "a .partial was left after a failed backup"
+reset_after_failure "a failed backup"
+# The sim is booted after it is copied but before it is removed: keep both.
+run_cmd env FAKE_BOOT_WHEN_COPIED="$GBO" "$SIM_LEASE" protect-migrate
+[[ $RC -ne 0 ]] || fail "a migrate reported success though a sim booted mid-move: $OUT"
+grep -q "$GBO is Booted" <<<"$OUT" || fail "no booted-after-copy message: $OUT"
+[[ ! -e $PROTECTED_SET/$GBO ]] || fail "the copy of a re-booted $GBO was kept"
+reset_after_failure "a booted sim mid-move"
+# A sim found in both sets (an interrupted earlier move): refuse, touch neither.
+mkdir -p "$PROTECTED_SET"
+cp -a "$DEFAULT_SET/$GBO" "$PROTECTED_SET/$GBO"
+run_cmd "$SIM_LEASE" protect-migrate
+[[ $RC -ne 0 ]] || fail "a migrate with $GBO in both sets reported success: $OUT"
+grep -q "$GBO is in both" <<<"$OUT" || fail "no in-both-sets message: $OUT"
+[[ -f $PROTECTED_SET/$GBO/data/marker ]] || fail "the in-both refusal removed the protected copy"
+reset_after_failure "an in-both-sets refusal"
+
 # 4. The move, with the guard first on PATH (as a profile install puts it):
-#    copy, verify, back up, then remove from the default set.
+#    copy, verify, back up, then remove from the default set. A stale .partial
+#    left by an interrupted run is cleared, not treated as the device.
+mkdir -p "$PROTECTED_SET"
+mkdir -p "$PROTECTED_SET/.$GBO.partial"
 run_cmd env PATH="$GUARDED_PATH" "$SIM_LEASE" protect-migrate
 [[ $RC -eq 0 ]] || fail "protect-migrate failed: $OUT"
 for udid in "$GBO" "$DUO_BASE"; do
@@ -273,6 +328,7 @@ done
 [[ $(jq -r .runtime "$PROTECTED_SET/$DUO_BASE/device.plist") == "$DUO_RUNTIME" ]] || fail "runtime changed"
 [[ $(jq -r .name "$PROTECTED_SET/$GBO/device.plist") == "GBO Wallet VM-test" ]] || fail "name changed"
 [[ -f $PROTECTED_SET/device_set.plist ]] || fail "no device_set.plist in the protected set"
+[[ -z $(find "$PROTECTED_SET" "$DEFAULT_SET" -maxdepth 1 -name '.*.partial') ]] || fail "a stale .partial was left"
 default_listed "$OTHER" || fail "the move touched another sim"
 [[ ! -e $FAKE/violations ]] || fail "protected sim touched in the default set: $(cat "$FAKE/violations")"
 
@@ -291,22 +347,68 @@ for call in "boot $GBO" "install $GBO /tmp/Wallet.app" "launch $GBO nl.example.w
   [[ $RC -eq 0 ]] || fail "by-hand 'simctl --set PROTECTED $call' refused: $OUT"
 done
 grep -q "^ProtectedDevices: simctl boot $GBO\$" "$XCRUN_TRACE" || fail "by-hand boot did not reach simctl"
+# Even by hand, erase and delete of a protected UDID are refused, so a person
+# cannot wipe or delete one by mistake.
+for sub in erase delete; do
+  run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl --set "$PROTECTED_SET" "$sub" "$GBO"
+  [[ $RC -eq 77 ]] || fail "by-hand '$sub' of a protected UDID not refused ($RC): $OUT"
+  [[ -e $PROTECTED_SET/$GBO ]] || fail "a refused $sub still removed $GBO"
+done
 # The default set: protected UDIDs are still refused, for everyone.
 run_cmd env -u SIM_LEASE_TOKEN PATH="$GUARDED_PATH" xcrun simctl boot "$GBO"
 [[ $RC -eq 77 ]] || fail "default-set boot of a protected UDID not refused ($RC): $OUT"
+grep -q "simctl --set" <<<"$OUT" && fail "the refusal message leaks the set path: $OUT"
 
-# 7. A leased command may not touch the protected set at all, however the path
-#    is written. The lease is a real one: init the iPhone pool, then run.
+# The protected set is recognized however its --set path is written. Inside a
+# lease any use of it is refused before anything runs, so a non-protected,
+# non-leased target shows the set alone is what the guard recognizes.
+NP=99999999-9999-4999-8999-999999999999
+link=$TMP/protected-link
+ln -snf "$PROTECTED_SET" "$link"
+recognized() {
+  run_cmd env SIM_LEASE_TOKEN=x PATH="$GUARDED_PATH" xcrun simctl --set "$1" boot "$NP"
+  [[ $RC -eq 77 ]] || fail "protected-set spelling '$1' not recognized as the protected set ($RC): $OUT"
+}
+recognized "$PROTECTED_SET"
+recognized "$PROTECTED_SET/"
+recognized "$PROTECTED_SET/../${PROTECTED_SET##*/}"
+recognized "${PROTECTED_SET%/*}/./${PROTECTED_SET##*/}"
+recognized "$link"
+if [[ -e ${PROTECTED_SET,,} && ${PROTECTED_SET,,} != "$PROTECTED_SET" && ${PROTECTED_SET,,} -ef $PROTECTED_SET ]]; then
+  recognized "${PROTECTED_SET,,}" # a case variant, on a case-insensitive filesystem
+fi
+# A leading ~, expanded against HOME. The guard gets it literally.
+mkdir -p "$TMP/home/PD"
+# shellcheck disable=SC2088
+run_cmd env SIM_LEASE_TOKEN=x HOME="$TMP/home" SIM_LEASE_PROTECTED_SET="$TMP/home/PD" PATH="$GUARDED_PATH" \
+  xcrun simctl --set '~/PD' boot "$NP"
+[[ $RC -eq 77 ]] || fail "a ~ --set path not recognized as the protected set ($RC): $OUT"
+# A spelling that is not the protected set is not refused on its account.
+recognized_not() {
+  run_cmd env SIM_LEASE_TOKEN=x PATH="$GUARDED_PATH" xcrun simctl --set "$1" boot "$NP"
+  [[ $RC -ne 77 ]] || fail "spelling '$1' wrongly taken for the protected set: $OUT"
+}
+recognized_not "$DEFAULT_SET"
+
+# 7. A leased command may not touch the protected set, however the path is
+#    written and with any extra --set, but its own status listing of the set is
+#    allowed. The lease is a real one: init the iPhone pool, then run.
 "$SIM_LEASE" init >/dev/null 2>&1 || fail "init of the iPhone pool failed"
 cat >"$TMP/leased.sh" <<'SH'
 #!/usr/bin/env bash
-# Each call must be refused with status 77; print the statuses.
+# Each line prints the statuses of its calls.
 p=$SIM_LEASE_PROTECTED_SET
+# A mutation of the protected set, written three ways: all refused (77).
 for set in "$p" "$p/" "$p/../ProtectedDevices"; do
   xcrun simctl --set "$set" boot EDD04C40-B5A6-4135-A2BB-19444D4E00B4 >/dev/null 2>&1; printf '%s ' $?
 done
+# The protected set followed by a harmless second --set: still refused (a
+# non-protected target, so only the set check can refuse it).
+xcrun simctl --set="$p" --set "$SIM_LEASE_STATE_DIR/elsewhere" boot 99999999-9999-4999-8999-999999999999 \
+  >/dev/null 2>&1
+printf '%s ' $?
+# A read-only listing of the protected set is allowed, so status can count it.
 simctl --set "$p" list devices --json >/dev/null 2>&1; printf '%s ' $?
-xcrun simctl --set="$p" launch E1C0D127-94F5-4FF6-B9D8-400507B67947 x >/dev/null 2>&1; printf '%s ' $?
 # Its own sim, in the default set, still works.
 xcrun simctl launch "$SIM_UDID" com.example.app >/dev/null 2>&1; printf '%s\n' $?
 SH
@@ -314,9 +416,9 @@ chmod +x "$TMP/leased.sh"
 : >"$XCRUN_TRACE"
 run_cmd "$SIM_LEASE" run -- "$TMP/leased.sh"
 [[ $RC -eq 0 ]] || fail "leased run failed: $OUT"
-grep -qx '77 77 77 77 77 0' <<<"$OUT" || fail "leased protected-set calls not all refused: $OUT"
+grep -qx '77 77 77 77 0 0' <<<"$OUT" || fail "leased protected-set guarding is wrong: $OUT"
 if grep -q '^ProtectedDevices: simctl \(boot\|launch\)' "$XCRUN_TRACE"; then
-  fail "a leased call reached the protected set: $(cat "$XCRUN_TRACE")"
+  fail "a leased mutation reached the protected set: $(cat "$XCRUN_TRACE")"
 fi
 grep -q 'protected device set' "$TMP/state/guard.log" || fail "refusal not logged"
 
