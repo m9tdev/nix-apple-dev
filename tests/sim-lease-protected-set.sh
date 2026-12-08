@@ -11,8 +11,11 @@
 # active sims of the protected set.
 #
 # Runs against a fake xcrun whose device sets are real directories
-# (SET/UDID/device.plist, here JSON), listed by scanning them as CoreSimulator
-# does; a fake simslim and plutil. The sim-lease under test must call simslim
+# (SET/UDID/device.plist, here JSON), and which behaves like CoreSimulatorService
+# as seen on a Mac: it scans a set once, when the set is first opened, and from
+# then on knows only the devices that were there and those it creates, clones
+# or deletes itself. A folder copied into an open set is not listed until the
+# service restarts (fake_restart). A fake simslim and plutil. The sim-lease under test must call simslim
 # through $FAKE_SIMSLIM; see tests/sim-lease-local.sh, or the flake's
 # sim-lease-protected-set check.
 # shellcheck disable=SC2016
@@ -57,8 +60,10 @@ fail() {
 
 # The real xcrun stand-in. `--set PATH` selects a device set (default:
 # $SIM_LEASE_DEFAULT_SET); each call is traced with its set's directory name.
-# A call on a protected UDID in the default set, other than a list, is a
-# violation: after the move nothing may reach them there.
+# A call on a protected UDID in the default set, other than a list or a delete,
+# is a violation: nothing may reach them there. sim-lease deletes each one from
+# the default set once its copy is listed in the protected set; those deletes
+# are logged in $FAKE/protected-deletes.
 cat >"$TMP/bin/xcrun" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -81,7 +86,24 @@ printf '%s: simctl %s\n' "${set_dir##*/}" "$*" >>"$XCRUN_TRACE"
 sub=${1:-}
 shift || true
 meta() { printf '%s/%s/device.plist' "$set_dir" "${1^^}"; }
-need() { [[ -f $(meta "$1") ]] || { echo "Invalid device: $1" >&2; exit 148; }; }
+# The service opens a set on first use: it writes the set's index and records
+# the devices whose folders are there. That record is all it lists later.
+known_list=$FAKE/opened/${set_dir//\//_}
+if [[ ! -f $known_list ]]; then
+  mkdir -p "$FAKE/opened"
+  [[ -e $set_dir/device_set.plist ]] || echo '<plist version="1.0"><dict/></plist>' >"$set_dir/device_set.plist"
+  for dir in "$set_dir"/*/; do
+    dir=${dir%/}
+    [[ ! -f $dir/device.plist ]] || printf '%s\n' "${dir##*/}"
+  done >"$known_list"
+fi
+known() { grep -qixF -- "$1" "$known_list"; }
+remember() { printf '%s\n' "${1^^}" >>"$known_list"; }
+forget() {
+  grep -vixF -- "$1" "$known_list" >"$known_list.tmp" || true
+  mv "$known_list.tmp" "$known_list"
+}
+need() { known "$1" && [[ -f $(meta "$1") ]] || { echo "Invalid device: $1" >&2; exit 148; }; }
 set_field() {
   jq --arg k "$2" --arg v "$3" '.[$k] = $v' "$(meta "$1")" >"$(meta "$1").tmp"
   mv "$(meta "$1").tmp" "$(meta "$1")"
@@ -95,6 +117,10 @@ new_udid() {
 if [[ $sub != list && ${set_dir##*/} == "${SIM_LEASE_DEFAULT_SET##*/}" ]]; then
   for p in $FAKE_PROTECTED; do
     if [[ " ${*^^} " == *" $p "* ]]; then
+      if [[ $sub == delete ]]; then
+        echo "$p" >>"$FAKE/protected-deletes"
+        continue
+      fi
       echo "simctl $sub $*" >>"$FAKE/violations"
       echo "fake: refusing to touch protected $p in the default set" >&2
       exit 98
@@ -119,20 +145,25 @@ case $sub in
       'devices --json' | 'devices booted --json')
         booted=
         [[ $* == *booted* ]] && booted=1
-        # Test hooks. FAKE_WRONG: the protected set lists that UDID as
-        # Creating, so a copy into it fails verification. FAKE_BOOT_WHEN_COPIED:
-        # the default set lists that UDID as Booted once a copy of it exists in
-        # the protected set, as if someone booted it during the move.
+        # Test hooks. FAKE_WRONG: every set but the default lists that UDID as
+        # Creating, so a copy of it fails verification. FAKE_BOOT_WHEN_COPIED:
+        # the default set lists that UDID as Booted once a copy of it exists
+        # elsewhere under CoreSimulator (a staging set or the protected set), as
+        # if someone booted it during the move.
         wrong='' boot_copied=''
-        if [[ -n ${FAKE_WRONG:-} && -e $SIM_LEASE_PROTECTED_SET && $set_dir -ef $SIM_LEASE_PROTECTED_SET ]]; then
+        if [[ -n ${FAKE_WRONG:-} ]] && ! [[ $set_dir -ef $SIM_LEASE_DEFAULT_SET ]]; then
           wrong=$FAKE_WRONG
         fi
-        if [[ -n ${FAKE_BOOT_WHEN_COPIED:-} && $set_dir -ef $SIM_LEASE_DEFAULT_SET &&
-          -d $SIM_LEASE_PROTECTED_SET/${FAKE_BOOT_WHEN_COPIED^^} ]]; then
-          boot_copied=$FAKE_BOOT_WHEN_COPIED
+        if [[ -n ${FAKE_BOOT_WHEN_COPIED:-} && $set_dir -ef $SIM_LEASE_DEFAULT_SET ]]; then
+          for dir in "${SIM_LEASE_DEFAULT_SET%/*}"/*/"${FAKE_BOOT_WHEN_COPIED^^}" \
+            "${SIM_LEASE_DEFAULT_SET%/*}"/.*/"${FAKE_BOOT_WHEN_COPIED^^}"; do
+            [[ -d $dir && ! $dir -ef $SIM_LEASE_DEFAULT_SET/${FAKE_BOOT_WHEN_COPIED^^} ]] && boot_copied=$FAKE_BOOT_WHEN_COPIED
+          done
         fi
-        shopt -s nullglob
-        files=("$set_dir"/*/device.plist)
+        files=()
+        while IFS= read -r udid; do
+          [[ ! -f $set_dir/$udid/device.plist ]] || files+=("$set_dir/$udid/device.plist")
+        done <"$known_list"
         { ((${#files[@]} == 0)) || cat "${files[@]}"; } |
           jq -s --arg booted "$booted" --arg wrong "$wrong" --arg bc "$boot_copied" \
             --arg empty "${FAKE_EMPTY_TYPE:-}" '
@@ -147,27 +178,34 @@ case $sub in
     esac
     ;;
   create)
+    # A test hook: create misbehaves and prints this UDID, creating nothing.
+    [[ -z ${FAKE_CREATE_PRINTS:-} ]] || { printf '%s\n' "$FAKE_CREATE_PRINTS"; exit 0; }
     udid=$(new_udid)
     mkdir -p "$set_dir/$udid/data"
     jq -n --arg u "$udid" --arg n "$1" --arg t "$2" --arg r "$3" \
       '{UDID: $u, name: $n, deviceType: $t, runtime: $r, state: "Shutdown"}' >"$(meta "$udid")"
+    remember "$udid"
     echo "$udid"
     ;;
   clone)
     need "$1"
     [[ $(state_of "$1") == Shutdown ]] || { echo "Unable to clone device in current state: $(state_of "$1")" >&2; exit 149; }
-    # A test hook: clone misbehaves and prints the source UDID, creating nothing.
-    [[ -z ${FAKE_CLONE_RETURNS_SOURCE:-} ]] || { printf '%s\n' "${1^^}"; exit 0; }
     udid=$(new_udid)
     cp -R "$set_dir/${1^^}" "$set_dir/$udid"
     set_field "$udid" UDID "$udid"
     set_field "$udid" name "$2"
+    remember "$udid"
     echo "$udid"
     ;;
   boot) need "$1"; set_field "$1" state Booted ;;
   shutdown) need "$1"; set_field "$1" state Shutdown ;;
   bootstatus) need "$1"; [[ $(state_of "$1") == Booted ]] || set_field "$1" state Booted ;;
-  delete) need "$1"; rm -rf "${set_dir:?}/${1^^}" ;;
+  delete)
+    need "$1"
+    [[ $(state_of "$1") == Shutdown ]] || { echo "Unable to delete device in current state: $(state_of "$1")" >&2; exit 149; }
+    rm -rf "${set_dir:?}/${1^^}"
+    forget "$1"
+    ;;
   erase) need "$1" ;;
   listapps) need "$1"; echo '{"com.apple.mobilesafari": {}}' ;;
   install | launch | openurl | uninstall | keychain | ui | io | spawn | terminate) need "$1" ;;
@@ -226,6 +264,12 @@ add_device "$DEFAULT_SET" "$GBO" "GBO Wallet VM-test" "$IPHONE_TYPE" "$IPHONE_RU
 add_device "$DEFAULT_SET" "$DUO_BASE" "iPhone Duo" "$DUO_TYPE" "$DUO_RUNTIME"
 add_device "$DEFAULT_SET" "$OTHER" "My own iPhone" "$IPHONE_TYPE" "$IPHONE_RUNTIME"
 : >"$XCRUN_TRACE"
+
+# fake_restart: CoreSimulatorService restarts (a reboot, or a log out and in):
+# every set is scanned again when next opened.
+fake_restart() {
+  rm -rf "$FAKE/opened"
+}
 
 # set_state SET UDID STATE: what CoreSimulator would report (a person booted it).
 set_state() {
@@ -327,12 +371,25 @@ grep -q "$GBO is Booted" <<<"$OUT" || fail "no clear refusal for a booted sim: $
 [[ ! -d $PROTECTED_SET/$GBO && ! -d $PROTECTED_SET/$DUO_BASE ]] || fail "a refused migrate copied a sim"
 set_state "$DEFAULT_SET" "$GBO" Shutdown
 
-# 3b. Failure paths, each leaving every original in the default set untouched.
+# 3b. Failure paths, each leaving every original in the default set untouched
+#     and listed, and no staging set behind. Each is followed by a service
+#     restart, as a person would do before retrying, since a failed attempt
+#     may have opened the protected set.
+staging_left() {
+  local dir
+  for dir in "$TMP"/CoreSimulator/.sim-lease-staging.*; do
+    [[ -e $dir ]] && return 0
+  done
+  return 1
+}
 reset_after_failure() {
+  ! staging_left || fail "$1 left a staging set behind"
   rm -rf "$PROTECTED_SET"
+  fake_restart
   [[ -f $DEFAULT_SET/$GBO/data/marker && -f $DEFAULT_SET/$DUO_BASE/data/marker ]] ||
     fail "$1 lost an original from the default set"
-  [[ ! -e $FAKE/violations ]] || fail "$1 touched a protected sim in the default set"
+  { default_listed "$GBO" && default_listed "$DUO_BASE"; } || fail "$1 left an original unlisted"
+  [[ ! -e $FAKE/violations && ! -e $FAKE/protected-deletes ]] || fail "$1 touched a protected sim in the default set"
 }
 # The copy does not verify in the target set: remove the copy, keep the original.
 run_cmd env FAKE_WRONG="$GBO" "$SIM_LEASE" protect-migrate
@@ -352,7 +409,6 @@ run_cmd env SIM_LEASE_BACKUP_DIR="$TMP/notadir/sub" "$SIM_LEASE" protect-migrate
 [[ $RC -ne 0 ]] || fail "a migrate with a failed backup reported success: $OUT"
 grep -q "back up $GBO" <<<"$OUT" || fail "no backup-failure message: $OUT"
 [[ ! -e $PROTECTED_SET/$GBO ]] || fail "a copy was kept after a failed backup"
-[[ -z $(find "$PROTECTED_SET" -name '.*.partial' 2>/dev/null) ]] || fail "a .partial was left after a failed backup"
 reset_after_failure "a failed backup"
 # The sim is booted after it is copied but before it is removed: keep both.
 run_cmd env FAKE_BOOT_WHEN_COPIED="$GBO" "$SIM_LEASE" protect-migrate
@@ -370,10 +426,13 @@ grep -q "$GBO is in both" <<<"$OUT" || fail "no in-both-sets message: $OUT"
 reset_after_failure "an in-both-sets refusal"
 
 # 4. The move, with the guard first on PATH (as a profile install puts it):
-#    copy, verify, back up, then remove from the default set. A stale .partial
-#    left by an interrupted run is cleared, not treated as the device.
-mkdir -p "$PROTECTED_SET"
-mkdir -p "$PROTECTED_SET/.$GBO.partial"
+#    copy into a staging set and verify there, back up, rename the staging set
+#    to the protected set and verify it lists them, then delete each original
+#    from the default set through simctl. Both sets stay open throughout, as
+#    on a Mac where the default set always is. A staging set left by an
+#    interrupted run is removed.
+default_listed "$GBO" || fail "the default set is not open before the move"
+mkdir -p "$TMP/CoreSimulator/.sim-lease-staging.stale/$GBO"
 run_cmd env PATH="$GUARDED_PATH" "$SIM_LEASE" protect-migrate
 [[ $RC -eq 0 ]] || fail "protect-migrate failed: $OUT"
 for udid in "$GBO" "$DUO_BASE"; do
@@ -388,9 +447,11 @@ done
 [[ $(jq -r .runtime "$PROTECTED_SET/$DUO_BASE/device.plist") == "$DUO_RUNTIME" ]] || fail "runtime changed"
 [[ $(jq -r .name "$PROTECTED_SET/$GBO/device.plist") == "GBO Wallet VM-test" ]] || fail "name changed"
 [[ -f $PROTECTED_SET/device_set.plist ]] || fail "no device_set.plist in the protected set"
-[[ -z $(find "$PROTECTED_SET" "$DEFAULT_SET" -maxdepth 1 -name '.*.partial') ]] || fail "a stale .partial was left"
+! staging_left || fail "a staging set was left behind"
 default_listed "$OTHER" || fail "the move touched another sim"
 [[ ! -e $FAKE/violations ]] || fail "protected sim touched in the default set: $(cat "$FAKE/violations")"
+[[ $(sort "$FAKE/protected-deletes" | tr '\n' ' ') == "$(printf '%s\n' "$DUO_BASE" "$GBO" | sort | tr '\n' ' ')" ]] ||
+  fail "the originals were not each deleted once through simctl: $(cat "$FAKE/protected-deletes" 2>/dev/null)"
 
 # 5. Idempotent: a rerun finds both moved and changes nothing.
 before=$(snapshot)
@@ -535,28 +596,32 @@ run_cmd env SIM_LEASE_MAX_BOOTED=1 timeout 3 "$SIM_LEASE" run -- true
 grep -q 'boot limit reached (1/1)' <<<"$OUT" || fail "a run did not wait for the cap: $OUT"
 xcrun simctl --set "$PROTECTED_SET" shutdown "$GBO"
 
-# 9. A Duo pool member built from the base Duo, read from the protected set:
-#    cloned there, then moved into the default set under its new UDID.
+# 9. A Duo pool member built from the base Duo in the protected set. simctl
+#    cannot clone across sets, and a folder copied into the open default set
+#    would not be listed, so init creates the member there through simctl
+#    (listed at once) and fills its data folder from the base. Nothing in the
+#    protected set changes.
 : >"$XCRUN_TRACE"
+protected_before=$(cd "$PROTECTED_SET" && find . -type f | LC_ALL=C sort | xargs md5sum)
 run_cmd env PATH="$GUARDED_PATH" "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE"
 [[ $RC -eq 0 ]] || fail "init --device duo --clone-from failed: $OUT"
 duo=$(xcrun simctl list devices --json | jq -r '[.devices[][] | select(.name == "pool-test-duo-1") | .udid] | .[0] // empty')
-[[ -n $duo && $duo != "$DUO_BASE" ]] || fail "no pool-test-duo-1 in the default set: $OUT"
-[[ $(jq -r .runtime "$DEFAULT_SET/$duo/device.plist") == "$DUO_RUNTIME" ]] || fail "clone has the wrong runtime"
-[[ $(jq -r .deviceType "$DEFAULT_SET/$duo/device.plist") == "$DUO_TYPE" ]] || fail "clone has the wrong device type"
-grep -qx 'data of iPhone Duo' "$DEFAULT_SET/$duo/data/marker" || fail "pool-test-duo-1 is not a clone of the base"
-grep -q "^ProtectedDevices: simctl clone $DUO_BASE pool-test-duo-1\$" "$XCRUN_TRACE" || fail "not cloned inside the protected set"
-! grep -q ': simctl create' "$XCRUN_TRACE" || fail "--clone-from created a sim instead"
-[[ ! -e $PROTECTED_SET/$duo ]] || fail "the clone was left in the protected set"
-mapfile -t protected_dirs < <(find "$PROTECTED_SET" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
-[[ ${protected_dirs[*]} == "$DUO_BASE $GBO" ]] || fail "protected set holds ${protected_dirs[*]}"
-listed "$PROTECTED_SET" "$DUO_BASE" || fail "the base Duo left the protected set"
-grep -q "simslim on $duo" "$XCRUN_TRACE" || fail "the clone was not slimmed"
-# A rerun finds the member and clones nothing.
+[[ -n $duo && $duo != "$DUO_BASE" ]] || fail "no pool-test-duo-1 listed in the default set: $OUT"
+[[ $(jq -r .runtime "$DEFAULT_SET/$duo/device.plist") == "$DUO_RUNTIME" ]] || fail "the member has the wrong runtime"
+[[ $(jq -r .deviceType "$DEFAULT_SET/$duo/device.plist") == "$DUO_TYPE" ]] || fail "the member has the wrong device type"
+grep -qx 'data of iPhone Duo' "$DEFAULT_SET/$duo/data/marker" || fail "pool-test-duo-1 does not hold the base's data"
+grep -q "^Devices: simctl create pool-test-duo-1 $DUO_TYPE $DUO_RUNTIME\$" "$XCRUN_TRACE" ||
+  fail "the member was not created in the default set with the base's type and runtime"
+! grep -q '^ProtectedDevices: simctl \(clone\|create\|delete\|erase\|boot\|rename\)' "$XCRUN_TRACE" ||
+  fail "init --clone-from changed the protected set: $(cat "$XCRUN_TRACE")"
+[[ $(cd "$PROTECTED_SET" && find . -type f | LC_ALL=C sort | xargs md5sum) == "$protected_before" ]] ||
+  fail "init --clone-from changed files in the protected set"
+grep -q "simslim on $duo" "$XCRUN_TRACE" || fail "the member was not slimmed"
+# A rerun finds the member and creates nothing.
 : >"$XCRUN_TRACE"
 "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE" >/dev/null 2>&1 || fail "init --clone-from rerun failed"
-! grep -q 'simctl clone' "$XCRUN_TRACE" || fail "rerun cloned again"
-# The source must be in the protected set, and shut down.
+! grep -q 'simctl create' "$XCRUN_TRACE" || fail "rerun created another member"
+# The base must be in the protected set, and shut down.
 xcrun simctl delete "$duo"
 run_cmd "$SIM_LEASE" init --device duo --clone-from "$OTHER"
 expect_refused "$OTHER is not in the protected set" "clone from outside the protected set"
@@ -564,21 +629,28 @@ set_state "$PROTECTED_SET" "$DUO_BASE" Booted
 run_cmd "$SIM_LEASE" init --device duo --clone-from "$DUO_BASE"
 expect_refused "$DUO_BASE is Booted" "clone of a booted base"
 set_state "$PROTECTED_SET" "$DUO_BASE" Shutdown
-# A clone that prints its base's own UDID must not lead to removing the base.
-# The base here is not protected, so only the same-UDID check can stop it.
+# If simctl create printed the base's own UDID, filling "the new member" would
+# overwrite a device of that UDID in the default set. Here an unprotected base
+# is in both sets, so only the same-UDID check can stop it.
 SPARE=55555555-5555-4555-8555-555555555555
 add_device "$PROTECTED_SET" "$SPARE" "spare base" "$IPHONE_TYPE" "$IPHONE_RUNTIME"
-run_cmd env SIM_LEASE_PREFIX=pool-clone- FAKE_CLONE_RETURNS_SOURCE=1 "$SIM_LEASE" init --pool-size 1 --clone-from "$SPARE"
-expect_refused "source UDID $SPARE" "a clone that printed its base's UDID"
-[[ -f $PROTECTED_SET/$SPARE/data/marker ]] || fail "the base $SPARE was removed after its clone printed its UDID"
-! default_listed "$SPARE" || fail "the base $SPARE was copied into the default set"
-rm -rf "${PROTECTED_SET:?}/$SPARE"
-# Without --clone-from, init still creates a missing member.
+add_device "$DEFAULT_SET" "$SPARE" "spare in default" "$IPHONE_TYPE" "$IPHONE_RUNTIME"
+fake_restart
+run_cmd env SIM_LEASE_PREFIX=pool-clone- FAKE_CREATE_PRINTS="$SPARE" "$SIM_LEASE" init --pool-size 1 --clone-from "$SPARE"
+expect_refused "base's UDID $SPARE" "a create that printed the base's UDID"
+grep -qx 'data of spare in default' "$DEFAULT_SET/$SPARE/data/marker" ||
+  fail "the default-set $SPARE was overwritten with the base's data"
+grep -qx 'data of spare base' "$PROTECTED_SET/$SPARE/data/marker" || fail "the base $SPARE changed"
+rm -rf "${PROTECTED_SET:?}/$SPARE" "${DEFAULT_SET:?}/$SPARE"
+fake_restart
+# Without --clone-from, init still creates a missing member, with no base data.
 : >"$XCRUN_TRACE"
 "$SIM_LEASE" init --device duo >/dev/null 2>&1 || fail "init --device duo failed"
-grep -q 'Devices: simctl create pool-test-duo-1' "$XCRUN_TRACE" || fail "plain init did not create"
+grep -q '^Devices: simctl create pool-test-duo-1 ' "$XCRUN_TRACE" || fail "plain init did not create"
+duo=$(xcrun simctl list devices --json | jq -r '[.devices[][] | select(.name == "pool-test-duo-1") | .udid] | .[0] // empty')
+[[ -n $duo && ! -e $DEFAULT_SET/$duo/data/marker ]] || fail "plain init copied base data"
 
-# 10. Undo: back to the default set, same order, refused while one is booted.
+# 10. Undo. Refused while one is booted; the dry run changes nothing.
 set_state "$PROTECTED_SET" "$DUO_BASE" Booted
 before=$(snapshot)
 run_cmd "$SIM_LEASE" protect-undo
@@ -589,13 +661,34 @@ before=$(snapshot)
 run_cmd "$SIM_LEASE" protect-undo --dry-run
 expect_ok "would move $GBO" "undo dry run"
 [[ $(snapshot) == "$before" ]] || fail "undo dry run changed files"
+# First run: copy into a staging set, verify, back up, and place each folder
+# in the default set. The open default set does not list a placed folder until
+# the service restarts, so undo stops there and says so. The protected copies
+# stay in place and listed.
 run_cmd "$SIM_LEASE" protect-undo
-[[ $RC -eq 0 ]] || fail "protect-undo failed: $OUT"
+expect_ok "restart CoreSimulatorService" "undo first run"
+for udid in "$GBO" "$DUO_BASE"; do
+  listed "$PROTECTED_SET" "$udid" || fail "$udid left the protected set before the restart"
+  [[ -f $DEFAULT_SET/$udid/data/marker ]] || fail "$udid was not placed in the default set"
+  grep -q "^sim-lease: backup of $udid: $BACKUPS/" <<<"$OUT" || fail "no undo backup for $udid: $OUT"
+done
+! staging_left || fail "undo left a staging set behind"
+# Before the restart, a rerun finishes nothing and changes nothing.
+before=$(snapshot)
+run_cmd "$SIM_LEASE" protect-undo
+expect_refused "restart CoreSimulatorService" "undo rerun before the restart"
+[[ $(snapshot) == "$before" ]] || fail "an undo rerun before the restart changed files"
+listed "$PROTECTED_SET" "$GBO" || fail "an undo rerun before the restart removed a protected copy"
+# After the restart the default set lists them: the rerun deletes the
+# protected copies through simctl.
+fake_restart
+run_cmd "$SIM_LEASE" protect-undo
+[[ $RC -eq 0 ]] || fail "protect-undo after the restart failed: $OUT"
 for udid in "$GBO" "$DUO_BASE"; do
   [[ ! -e $PROTECTED_SET/$udid ]] || fail "$udid is still in the protected set"
+  ! listed "$PROTECTED_SET" "$udid" || fail "the protected set still lists $udid"
   default_listed "$udid" || fail "$udid is not back in the default set"
   [[ -f $DEFAULT_SET/$udid/data/marker ]] || fail "$udid data did not come back"
-  grep -q "^sim-lease: backup of $udid: $BACKUPS/" <<<"$OUT" || fail "no undo backup for $udid: $OUT"
 done
 run_cmd "$SIM_LEASE" protect-undo
 expect_ok "$GBO is already in the default set" "undo rerun"
@@ -603,5 +696,6 @@ expect_ok "$GBO is already in the default set" "undo rerun"
 by_hand erase all
 [[ $RC -eq 77 ]] || fail "'erase all' after protect-undo not refused ($RC): $OUT"
 [[ ! -e $FAKE/violations ]] || fail "protected sim touched in the default set: $(cat "$FAKE/violations")"
+[[ $(wc -l <"$FAKE/protected-deletes") -eq 2 ]] || fail "a protected sim was deleted from the default set after the move"
 
 echo 'protected-set test: PASS'

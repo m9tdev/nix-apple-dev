@@ -25,7 +25,9 @@ DUO_BASE=E1C0D127-94F5-4FF6-B9D8-400507B67947
 IPHONE_1=11111111-1111-4111-8111-111111111111
 IPHONE_2=22222222-2222-4222-8222-222222222222
 OTHER=33333333-3333-4333-8333-333333333333
-TMP=$(mktemp -d)
+# Resolved: the guard logs the paths a process runs with symlinks resolved, and
+# on macOS the temporary directory is under /var, a symlink to /private/var.
+TMP=$(cd "$(mktemp -d)" && pwd -P)
 LEASE_PID=
 HOLDER=
 DAEMON=
