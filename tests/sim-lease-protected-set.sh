@@ -283,7 +283,30 @@ for arg in "$@"; do
 done
 exec "$FAKE_BIN/xcrun" "$@"
 SH
-chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim" "$TMP/stub/xcrun"
+# cp with --reflink=always made to fail (FAKE_REFLINK=0) or to succeed as a
+# plain copy (FAKE_REFLINK=1), so both copy paths run on any filesystem. Each
+# reflink copy that succeeds is logged in $FAKE/reflinks.
+REAL_CP=$(command -v cp)
+export REAL_CP
+cat >"$TMP/bin/cp" <<'SH'
+#!/usr/bin/env bash
+args=() reflink=0
+for arg in "$@"; do
+  if [[ $arg == --reflink=always ]]; then
+    reflink=1
+  else
+    args+=("$arg")
+  fi
+done
+((reflink)) || exec "$REAL_CP" "$@"
+case ${FAKE_REFLINK:-} in
+  0) echo 'cp: failed to clone: Operation not supported' >&2; exit 1 ;;
+  1) "$REAL_CP" "${args[@]}" || exit ;;
+  *) "$REAL_CP" "$@" || exit ;;
+esac
+echo "$*" >>"$FAKE/reflinks"
+SH
+chmod +x "$TMP/bin/xcrun" "$TMP/bin/plutil" "$TMP/bin/simslim" "$TMP/stub/xcrun" "$TMP/bin/cp"
 export FAKE_BIN=$TMP/bin
 export IPHONE_RUNTIME DUO_RUNTIME IPHONE_TYPE DUO_TYPE
 # The fake is the "real" xcrun (as /usr/bin/xcrun); the guard goes in front
@@ -437,6 +460,63 @@ expect_refused "still lists $A" "a migrate whose delete left the original listed
 [[ $(real_state) == "$real_before" ]] || fail "the rehearsal touched the real sets"
 rm -rf "$R" "$TMP/rehearsal-backups"
 
+# 1d. Copies and backups take no extra space where the filesystem can clone
+#     (APFS clonefile on a Mac, reflinks elsewhere). Otherwise a full copy is
+#     made only if it fits with 1 GiB to spare, which is checked for every copy
+#     and backup before anything is copied. A throwaway sim holding an 8 TiB
+#     sparse file tells the paths apart: a full copy of it never fits.
+S=$TMP/space
+mkdir -p "$S/Devices"
+A2=$(xcrun simctl --set "$S/Devices" create space-base "$IPHONE_TYPE" "$IPHONE_RUNTIME")
+truncate -s 8T "$S/Devices/$A2/data/huge"
+echo 'data of space-base' >"$S/Devices/$A2/data/marker"
+space_run() {
+  run_cmd timeout 300 env SIM_LEASE_DEFAULT_SET="$S/Devices" SIM_LEASE_PROTECTED_SET="$S/Protected" \
+    SIM_LEASE_BACKUP_DIR="$S/backups" SIM_LEASE_PROTECTED_UDIDS="$A2" "$SIM_LEASE" "$@"
+}
+space_untouched() {
+  listed "$S/Devices" "$A2" || fail "$1 moved the sim"
+  [[ ! -e $S/Protected && -z $(find "$S/backups" -mindepth 1 2>/dev/null) ]] || fail "$1 copied or backed up something"
+  [[ -z $(find "$S" -maxdepth 1 -name '.sim-lease-staging.*') ]] || fail "$1 left a staging set"
+}
+space_moved() {
+  [[ $RC -eq 0 ]] || fail "$1 failed: $OUT"
+  grep -q "cloning $S/Devices/$A2" <<<"$OUT" || fail "$1 did not clone: $OUT"
+  { listed "$S/Protected" "$A2" && ! listed "$S/Devices" "$A2"; } || fail "$1 did not move the sim"
+  backup=$(sed -n "s/^sim-lease: backup of $A2: //p" <<<"$OUT")
+  [[ -d $backup && -f $backup/data/marker ]] || fail "$1: the backup is not a clone of the folder: $OUT"
+}
+if [[ $(uname) == Darwin ]]; then
+  # The test folder is on the same volume as everything else here: if it is
+  # APFS, everything is cloned; if not, the full copy does not fit.
+  space_run protect-migrate --dry-run
+  if grep -q "would clone $S/Devices/$A2" <<<"$OUT"; then
+    space_run protect-migrate
+    space_moved "a migrate that can clone"
+  else
+    expect_ok "not enough free space" "a dry run whose full copy does not fit"
+    space_run protect-migrate
+    expect_refused "not enough free space" "a migrate whose full copy does not fit"
+    space_untouched "a migrate whose full copy does not fit"
+  fi
+else
+  FAKE_REFLINK=0 space_run protect-migrate --dry-run
+  expect_ok "not enough free space" "a dry run whose full copy does not fit"
+  grep -q "would copy $S/Devices/$A2 in full" <<<"$OUT" || fail "the dry run does not say it would copy in full: $OUT"
+  space_untouched "a dry run"
+  FAKE_REFLINK=0 space_run protect-migrate
+  expect_refused "not enough free space" "a migrate whose full copy does not fit"
+  space_untouched "a migrate whose full copy does not fit"
+  : >"$FAKE/reflinks"
+  FAKE_REFLINK=1 space_run protect-migrate --dry-run
+  expect_ok "would clone $S/Devices/$A2" "a dry run that can clone"
+  space_untouched "a dry run"
+  FAKE_REFLINK=1 space_run protect-migrate
+  space_moved "a migrate that can clone"
+  [[ -s $FAKE/reflinks ]] || fail "no copy used a reflink"
+fi
+rm -rf "$S"
+
 # 2. Dry run: says what it would do, changes nothing, does not even create the set.
 before=$(snapshot)
 run_cmd "$SIM_LEASE" protect-migrate --dry-run
@@ -541,7 +621,11 @@ for udid in "$GBO" "$DUO_BASE"; do
   ! default_listed "$udid" || fail "the default set still lists $udid"
   backup=$(sed -n "s/^sim-lease: backup of $udid: //p" <<<"$OUT")
   [[ -n $backup && -f $backup && $backup == "$BACKUPS"/* ]] || fail "no backup path printed for $udid: $OUT"
-  tar -tzf "$backup" | grep -qx "$udid/data/marker" || fail "backup of $udid lacks its data"
+  if [[ -d $backup ]]; then
+    [[ -f $backup/data/marker ]] || fail "the backup folder of $udid lacks its data"
+  else
+    tar -tzf "$backup" | grep -qx "$udid/data/marker" || fail "backup of $udid lacks its data"
+  fi
 done
 [[ $(jq -r .runtime "$PROTECTED_SET/$DUO_BASE/device.plist") == "$DUO_RUNTIME" ]] || fail "runtime changed"
 [[ $(jq -r .name "$PROTECTED_SET/$GBO/device.plist") == "GBO Wallet VM-test" ]] || fail "name changed"
