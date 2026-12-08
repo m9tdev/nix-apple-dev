@@ -647,6 +647,8 @@ class Build:
             "INFOPLIST_OUTPUT_FORMAT": "binary", "PLIST_FILE_OUTPUT_FORMAT": "binary", "STRINGS_FILE_OUTPUT_ENCODING": "binary",
             "OTHER_CPLUSPLUSFLAGS": "$(OTHER_CFLAGS)",  # Xcode's default: C++ inherits the C flags
             "ENABLE_PREVIEWS": "NO", "SWIFT_EMIT_LOC_STRINGS": "NO", "GCC_PRECOMPILE_PREFIX_HEADER": "NO",
+            # iOS bundles are flat (macOS's are "deep": Contents/Resources), from the platform
+            "BUNDLE_FORMAT": "shallow", "SHALLOW_BUNDLE": "YES",
         }
         s.layer_dict(defaults)
         s.layer_dict(p["project"]["settings"])

@@ -254,6 +254,7 @@ class Simulator(unittest.TestCase):
             self.assertTrue(s.get("BUILT_PRODUCTS_DIR").endswith("/Debug-iphonesimulator"))
             self.assertTrue(s.get("SDK_NAME").startswith("iphonesimulator"))
             self.assertEqual(s.get("OTHER_CFLAGS"), "-DSIM")
+            self.assertEqual(s.get("BUNDLE_FORMAT"), "shallow")
             self.assertEqual(b.triple(s), "arm64-apple-ios16.4-simulator")
             self.assertEqual(s.get("PLATFORM_DIR"), os.path.join(b.devdir, "Platforms/iPhoneSimulator.platform"))
             d = make_build(root, {"IPHONEOS_DEPLOYMENT_TARGET": "16.4"}, [])
