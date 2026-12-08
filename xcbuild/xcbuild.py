@@ -663,6 +663,8 @@ class Build:
             # iOS bundles are flat (macOS's are "deep": Contents/Resources), from the platform
             "BUNDLE_FORMAT": "shallow", "SHALLOW_BUNDLE": "YES",
         }
+        if t["type"].endswith("app-extension"):
+            defaults["APPLICATION_EXTENSION_API_ONLY"] = "YES"  # the product type's default in Xcode
         s.layer_dict(defaults)
         s.layer_dict(p["project"]["settings"])
         if t["config"].get("xcconfig"):
@@ -926,6 +928,21 @@ class Build:
         """<openssl/crypto.h> finds OpenSSL.framework on macOS (its file system ignores case).
         A framework directory searched last, with a lowercase link to each framework in the
         search paths whose name has capitals and that no search path has in lowercase."""
+        # the same search paths with the same contents (a directory's mtime changes when an
+        # entry is added or removed): the same aliases as for an earlier target
+        key = []
+        for d in dirs:
+            try:
+                key.append((d, os.stat(d).st_mtime_ns))
+            except OSError:
+                key.append((d, None))
+        key = tuple(key)
+        memo = self.__dict__.setdefault("_framework_aliases", {})
+        if key not in memo:
+            memo[key] = self._framework_case_aliases(dirs)
+        return memo[key]
+
+    def _framework_case_aliases(self, dirs):
         found, lower = {}, set()
         for d in dirs:
             try:
@@ -1602,7 +1619,8 @@ def entitlements_der(v, root=True):
     if isinstance(v, bool):
         return der(0x01, b"\xff" if v else b"\x00")
     if isinstance(v, int):
-        return der(0x02, v.to_bytes(max(1, (v.bit_length() + 8) // 8), "big", signed=True))
+        # the fewest two's-complement bytes: 127 -> 7f, 128 -> 0080, -128 -> 80, -129 -> ff7f
+        return der(0x02, v.to_bytes((v if v >= 0 else ~v).bit_length() // 8 + 1, "big", signed=True))
     if isinstance(v, str):
         return der(0x0c, v.encode())
     if isinstance(v, list):
@@ -1630,6 +1648,13 @@ def linux_macro_plugins(flags):
             out[i + 1] = _plugins[path] + sep + mod
     return out
 
+def package_version(d):
+    try:
+        with open(os.path.join(d, "package.json")) as f:
+            return json.load(f).get("version")
+    except (OSError, ValueError):
+        return None
+
 def find_linux_plugin(path):
     try:
         with open(path, "rb") as f:
@@ -1645,7 +1670,8 @@ def find_linux_plugin(path):
             return None
         pkg = up
     with open(os.path.join(pkg, "package.json")) as f:
-        opt = json.load(f).get("optionalDependencies") or {}
+        meta = json.load(f)
+    opt = meta.get("optionalDependencies") or {}
     arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
     for name in sorted(n for n in opt if n.endswith("-linux-" + arch)):
         d = os.path.realpath(pkg)
@@ -1653,7 +1679,9 @@ def find_linux_plugin(path):
             for c in (os.path.join(d, "node_modules", name),
                       os.path.join(d, name) if os.path.basename(d) == "node_modules" else None):
                 exe = c and os.path.join(c, os.path.basename(path))
-                if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+                if exe and os.path.isfile(exe) and os.access(exe, os.X_OK) \
+                        and package_version(c) == meta.get("version"):
+                    # only the build of the same version: the plugin's protocol and macros match
                     with open(exe, "rb") as f:
                         if f.read(4) == b"\x7fELF":
                             log("  macro plugin: %s for %s" % (exe, path))

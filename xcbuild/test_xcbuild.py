@@ -159,6 +159,11 @@ class Lipo(unittest.TestCase):
             write(f, three.ljust(4096, b"\0") + x86.ljust(4096, b"\0") + arm.ljust(4096, b"\0") + i386)
             self.assertEqual(tool("lipo", "-remove", "x86_64", "-output", f, f).returncode, 0)
             self.assertEqual(tool("lipo", "-archs", f).stdout, "arm64 i386\n")
+            d2 = read(f)
+            n = struct.unpack(">I", d2[4:8])[0]
+            for k in range(n):
+                _, _, off, size, al = struct.unpack(">IIIII", d2[8 + 20 * k:28 + 20 * k])
+                self.assertEqual(off % (1 << al), 0)  # each slice at its alignment
             self.assertEqual(tool("lipo", "-thin", "i386", f, "-output", out).returncode, 0)
             self.assertEqual(read(out), i386)
 
@@ -303,6 +308,11 @@ class Simulator(unittest.TestCase):
         # keys sorted; an array is a SEQUENCE; integers in the fewest two's-complement bytes
         self.assertEqual(x.entitlements_der({"b": ["x"], "a": 300}).hex(),
                          "7018020101b013" "30070c01610202012c" "30080c016230030c0178")
+        for v, enc in ((0, "00"), (127, "7f"), (128, "0080"), (255, "00ff"), (256, "0100"),
+                       (-1, "ff"), (-128, "80"), (-129, "ff7f")):
+            body = x.entitlements_der({"i": v})[-len(enc) // 2:]
+            self.assertEqual(body.hex(), enc, v)
+            self.assertEqual(x.entitlements_der({"i": v})[-len(enc) // 2 - 1], len(enc) // 2, v)
         self.assertEqual(x.entitlements_der({"n": -1, "f": False}).hex(),
                          "7015020101b010" "30060c0166010100" "30060c016e0201ff")
 
@@ -338,6 +348,12 @@ class CopyFiles(unittest.TestCase):
             self.assertEqual(read(os.path.join(wrap, "PlugIns", "Ext.appex", "Ext")), b"exe")
             self.assertFalse(os.path.exists(os.path.join(wrap, "PlugIns", "Ext.appex", "Headers")))
             self.assertEqual(read(os.path.join(bpd, "extra", "notes.txt")), b"n")
+            # "copy only when installing": not in a build
+            with mock.patch.object(x, "log"):
+                b.copy_files(app, s, {"isa": "PBXCopyFilesBuildPhase", "dst_subfolder": 16, "dst_path": "install-only",
+                                      "deployment_only": "1",
+                                      "files": [{"path": os.path.join(root, "src", "notes.txt")}]}, wrap)
+            self.assertFalse(os.path.exists(os.path.join(bpd, "install-only")))
             with self.assertRaises(SystemExit):  # a missing product stops the build
                 with mock.patch.object(x, "log"):
                     b.copy_files(app, s, dict(ph, files=[{"built_product": "None.appex"}]), wrap)
@@ -446,7 +462,7 @@ class MacroPlugins(unittest.TestCase):
             pkg = os.path.join(store, "macros")
             os.makedirs(os.path.join(pkg, "apple"))
             write(os.path.join(pkg, "package.json"), json.dumps(
-                {"name": "macros", "optionalDependencies": {"@x/macros-linux-" + arch: "1", "@x/macros-win32-x64": "1"}}))
+                {"name": "macros", "version": "1", "optionalDependencies": {"@x/macros-linux-" + arch: "1", "@x/macros-win32-x64": "1"}}))
             mac = os.path.join(pkg, "apple", "Macros")
             write(mac, b"\xcf\xfa\xed\xfe" + b"\0" * 60)
             lin_dir = os.path.join(d, "node_modules/.bun/@x+macros-linux-%s@1/node_modules/@x/macros-linux-%s" % (arch, arch))
@@ -454,8 +470,14 @@ class MacroPlugins(unittest.TestCase):
             lin = os.path.join(lin_dir, "Macros")
             write(lin, b"\x7fELF" + b"\0" * 60)
             os.chmod(lin, 0o755)
+            write(os.path.join(lin_dir, "package.json"), json.dumps({"version": "2"}))
             os.makedirs(os.path.join(store, "@x"))
             os.symlink(lin_dir, os.path.join(store, "@x", "macros-linux-" + arch))
+            x._plugins.clear()
+            # another version's plugin: not used (its macros and protocol may differ)
+            self.assertEqual(x.linux_macro_plugins(["-load-plugin-executable", mac + "#Macros"]),
+                             ["-load-plugin-executable", mac + "#Macros"])
+            write(os.path.join(lin_dir, "package.json"), json.dumps({"version": "1"}))
             x._plugins.clear()
             with mock.patch.object(x, "log"):
                 out = x.linux_macro_plugins(["-DX", "-load-plugin-executable", mac + "#Macros"])
@@ -495,6 +517,165 @@ class CaseAliases(unittest.TestCase):
             self.assertEqual(flags[-1][:2], "-F")
             self.assertEqual(os.listdir(d), ["openssl.framework"])
             self.assertTrue(os.path.isdir(os.path.join(d, "openssl.framework", "Headers")))
+
+
+def make_app_build(root, platform, app_settings=None, ext_settings=None):
+    """make_build plus an app (App) and its extension (Ext) in the same project; commands go
+    to b.cmds instead of running: a link writes its executable and dependency info, rcodesign
+    rewrites the app's executable as a signature would."""
+    b = make_build(root, {}, [], platform=platform)
+    proj = b.targets["Lib"]["project"]
+    def target(name, typ, settings):
+        return {"name": name, "type": typ, "project": proj, "deps": [], "headers": [],
+                "config": {"settings": dict(settings or {})},
+                "phases": [{"isa": "PBXSourcesBuildPhase", "files": []}, {"isa": "PBXFrameworksBuildPhase", "files": []}]}
+    b.targets["App"] = target("App", "com.apple.product-type.application",
+                              dict({"PRODUCT_BUNDLE_IDENTIFIER": "com.example.app"}, **(app_settings or {})))
+    b.targets["Ext"] = target("Ext", "com.apple.product-type.app-extension",
+                              dict({"PRODUCT_BUNDLE_IDENTIFIER": "com.example.app.Ext"}, **(ext_settings or {})))
+    rt = os.path.join(b.toolchain, "usr/lib/clang/21/lib/darwin")
+    os.makedirs(rt, exist_ok=True)
+    for n in ("libclang_rt.ios.a", "libclang_rt.iossim.a"):
+        write(os.path.join(rt, n), "rt")
+    b.cmds = []
+    def run(cmd, cwd=None, env=None, quiet=False):
+        b.cmds.append(list(cmd))
+        if cmd[0] == "clang" and "-o" in cmd:
+            exe = cmd[cmd.index("-o") + 1]
+            write(exe, "linked")
+            obj = os.path.join(root, "in.o")  # an input written well before the step
+            if not os.path.exists(obj):
+                write(obj, "o")
+                old = time.time_ns() - 2 * x.RACY_NS - 10**9
+                os.utime(obj, ns=(old, old))
+            info = cmd[cmd.index("-dependency_info") + 2]
+            write(info, b"\x00lld\x00\x10" + obj.encode() + b"\x00")
+        elif cmd[0] == "rcodesign":
+            exe = os.path.join(cmd[-1], "App")
+            with open(exe, "ab") as f:
+                f.write(b"+signature")
+        return ""
+    b.run = run
+    return b
+
+
+class AppTargets(unittest.TestCase):
+    """The app and its extension, for the simulator and for a device: link, Info.plist, signature."""
+
+    def links(self, b):
+        return [c for c in b.cmds if c[0] == "clang" and "-o" in c]
+
+    def build(self, b, name):
+        with mock.patch.object(x, "log"):
+            b.build_target(name)
+
+    def test_extension_link(self):
+        for platform, rt in (("iphonesimulator", "libclang_rt.iossim.a"), ("iphoneos", "libclang_rt.ios.a")):
+            with tempfile.TemporaryDirectory() as root:
+                b = make_app_build(root, platform)
+                self.build(b, "Ext")
+                cmd = self.links(b)[0]
+                self.assertIn("-fapplication-extension", cmd)
+                i = cmd.index("_NSExtensionMain")
+                self.assertEqual(cmd[i - 3:i + 1], ["-Xlinker", "-e", "-Xlinker", "_NSExtensionMain"])
+                self.assertTrue(any(c.endswith("/" + rt) for c in cmd), platform)
+                self.assertEqual(b.settings(b.targets["Ext"]).get("APPLICATION_EXTENSION_API_ONLY"), "YES")
+                b.cmds.clear()
+                self.build(b, "App")
+                self.assertNotIn("_NSExtensionMain", self.links(b)[0])
+                self.assertNotIn("-fapplication-extension", self.links(b)[0])
+
+    def test_entitlements_in_simulator_binaries_only(self):
+        for platform in ("iphonesimulator", "iphoneos"):
+            with tempfile.TemporaryDirectory() as root:
+                os.makedirs(os.path.join(root, "src"))
+                with open(os.path.join(root, "src", "App.entitlements"), "wb") as f:
+                    plistlib.dump({"com.apple.security.application-groups": ["group.x"]}, f)
+                b = make_app_build(root, platform, app_settings={"CODE_SIGN_ENTITLEMENTS": "App.entitlements"})
+                self.build(b, "App")
+                cmd = self.links(b)[0]
+                sects = [cmd[i + 4] for i, c in enumerate(cmd) if c == "-sectcreate"]
+                if platform == "iphonesimulator":
+                    self.assertEqual(sects, ["__entitlements", "__ents_der"])
+                    xcent = cmd[cmd.index("__entitlements") + 2]
+                    self.assertEqual(plistlib.loads(read(xcent)), {"com.apple.security.application-groups": ["group.x"]})
+                else:
+                    self.assertEqual(sects, [])
+
+    def test_signed_on_simulator_without_relink(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_app_build(root, "iphonesimulator")
+            self.build(b, "App")
+            wrap = os.path.join(b.settings(b.targets["App"]).get("BUILT_PRODUCTS_DIR"), "App.app")
+            self.assertEqual([c for c in b.cmds if c[0] == "rcodesign"], [["rcodesign", "sign", wrap]])
+            self.assertEqual(read(os.path.join(wrap, "App")), b"linked+signature")
+            # the next build: up to date, though the signature rewrote the executable
+            b2 = make_app_build(root, "iphonesimulator")
+            self.build(b2, "App")
+            self.assertEqual(self.links(b2), [])
+            self.assertEqual(len([c for c in b2.cmds if c[0] == "rcodesign"]), 1)
+            # an executable changed by something else is linked again
+            write(os.path.join(wrap, "App"), "tampered")
+            b3 = make_app_build(root, "iphonesimulator")
+            self.build(b3, "App")
+            self.assertEqual(len(self.links(b3)), 1)
+
+    def test_no_signature_for_device(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_app_build(root, "iphoneos")
+            self.build(b, "App")
+            self.assertEqual([c for c in b.cmds if c[0] == "rcodesign"], [])
+
+    def test_info_plist(self):
+        for platform, name in (("iphonesimulator", "iPhoneSimulator"), ("iphoneos", "iPhoneOS")):
+            with tempfile.TemporaryDirectory() as root:
+                b = make_app_build(root, platform)
+                for t in ("App", "Ext"):
+                    self.build(b, t)
+                    s = b.settings(b.targets[t])
+                    d = plistlib.loads(read(os.path.join(s.get("BUILT_PRODUCTS_DIR"), s.get("WRAPPER_NAME"), "Info.plist")))
+                    self.assertEqual(d["CFBundleSupportedPlatforms"], [name])
+                    self.assertEqual(d["DTPlatformName"], platform)
+                    self.assertEqual(d["CFBundlePackageType"], "APPL" if t == "App" else "XPC!")
+
+    def test_bundle_id_override_follows_into_extension(self):
+        with tempfile.TemporaryDirectory() as root:
+            b = make_app_build(root, "iphonesimulator")
+            b.a.bundle_id = "org.other.app"
+            for t in ("App", "Ext"):
+                self.build(b, t)
+            ids = {}
+            for t in ("App", "Ext"):
+                s = b.settings(b.targets[t])
+                ids[t] = plistlib.loads(read(os.path.join(s.get("BUILT_PRODUCTS_DIR"), s.get("WRAPPER_NAME"), "Info.plist")))["CFBundleIdentifier"]
+            self.assertEqual(ids, {"App": "org.other.app", "Ext": "org.other.app.Ext"})
+
+    def test_actool_platform(self):
+        for platform in ("iphonesimulator", "iphoneos"):
+            with tempfile.TemporaryDirectory() as root:
+                b = make_app_build(root, platform)
+                t = b.targets["App"]
+                s = b.settings(t)
+                b.assets, b.storyboards = [os.path.join(root, "A.xcassets")], []
+                b.compile_assets(t, s, os.path.join(root, "App.app"))
+                cmd = b.cmds[0]
+                self.assertEqual(cmd[cmd.index("--platform") + 1], platform)
+
+    def test_swiftmodule_name(self):
+        for platform, mod in (("iphonesimulator", "arm64-apple-ios-simulator.swiftmodule"),
+                              ("iphoneos", "arm64-apple-ios.swiftmodule")):
+            with tempfile.TemporaryDirectory() as root:
+                b = make_app_build(root, platform)
+                t = b.targets["Lib"]
+                s = b.settings(t)
+                b.steps = x.Steps(os.path.join(root, "steps.json"), "env")
+                objdir = os.path.join(root, "objs")
+                os.makedirs(objdir)
+                with mock.patch.object(x, "log"):
+                    b.compile_swift(t, s, [{"path": os.path.join(root, "a.swift")}], objdir)
+                cmd = b.cmds[0]
+                self.assertEqual(os.path.basename(cmd[cmd.index("-emit-module-path") + 1]), mod)
+                self.assertEqual(cmd[cmd.index("-target") + 1].endswith("-simulator"), platform == "iphonesimulator")
 
 
 class Ipconfig(unittest.TestCase):
