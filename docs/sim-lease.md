@@ -425,7 +425,10 @@ copied folder in an open set:
 - `protect-undo` places the checked folders in the default set, where the
   service lists them only after its next restart; a second run then finishes.
 
-An original is never removed until its copy is listed where it belongs.
+An original is never removed until its copy is listed where it belongs, and,
+for a move, holds the same files. `protect-migrate`, `protect-undo` and
+`init --clone-from` refuse to run inside a lease (with `SIM_LEASE_TOKEN` set),
+as they end in `sim-lease`'s own deletes of protected UDIDs past the guard.
 
 #### Rehearse with a throwaway simulator first (required)
 
@@ -433,34 +436,60 @@ The tests run against a fake `simctl` that behaves like the service as
 described above. Before the real move, rehearse each step on the Mac with a
 throwaway simulator, in throwaway sets, and continue only if every check
 passes. The built-in protected simulators are not in these sets, so the
-commands report them as in neither set and leave them alone. No restart is
-needed: the undo part uses a second throwaway set that the service has never
-opened, which, like a restarted service, lists the folders it finds.
+commands report them as in neither set and leave them alone. Run it from a
+shell outside any lease, with the package installed in the profile (so the
+guard is on `PATH`). No restart is needed: the undo part uses a second
+throwaway set that the service has never opened, which, like a restarted
+service, lists the folders it finds.
+
+Before starting, check the real state (checklist item 1 below):
+
+```sh
+test ! -e ~/Library/Developer/CoreSimulator/ProtectedDevices && echo 'no protected set yet'
+xcrun simctl list devices | grep -E 'EDD04C40|E1C0D127'                # both (Shutdown)
+which -a xcrun                                                         # the guard first, then /usr/bin/xcrun
+df -h ~                                                                # free space
+du -sh ~/Library/Developer/CoreSimulator/Devices/EDD04C40-B5A6-4135-A2BB-19444D4E00B4 \
+  ~/Library/Developer/CoreSimulator/Devices/E1C0D127-94F5-4FF6-B9D8-400507B67947
+```
+
+Then the rehearsal. Its backups go outside `$R`, so they outlive it:
 
 ```sh
 R=$(mktemp -d)
-mkdir -p "$R/Devices"
+B=~/sim-lease-rehearsal-backups
+mkdir -p "$R/Devices" "$B"
 RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-27-2   # an installed iOS runtime
-A=$(xcrun simctl --set "$R/Devices" create rehearsal-base com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$RUNTIME")
+TYPE=com.apple.CoreSimulator.SimDeviceType.iPhone-17
+A=$(xcrun simctl --set "$R/Devices" create rehearsal-base "$TYPE" "$RUNTIME")
+mkdir -p "$R/Devices/$A/data" && echo rehearsal >"$R/Devices/$A/data/rehearsal-marker"
+(cd "$R/Devices/$A" && find . | sort) >"$B/tree-before"
+xattr -lr "$R/Devices/$A" >"$B/xattr-before"
 export SIM_LEASE_DEFAULT_SET=$R/Devices SIM_LEASE_PROTECTED_SET=$R/ProtectedDevices \
-  SIM_LEASE_BACKUP_DIR=$R/backups SIM_LEASE_PROTECTED_UDIDS=$A
+  SIM_LEASE_BACKUP_DIR=$B SIM_LEASE_PROTECTED_UDIDS=$A
 
 # Migrate: A leaves the first set and lists, Shutdown, in the second.
 sim-lease protect-migrate --dry-run
 sim-lease protect-migrate
 xcrun simctl --set "$R/Devices" list devices | grep -c "$A"            # 0
 xcrun simctl --set "$R/ProtectedDevices" list devices | grep "$A"      # (Shutdown)
+(cd "$R/ProtectedDevices/$A" && find . | sort) | diff "$B/tree-before" -   # no output
+xattr -lr "$R/ProtectedDevices/$A" | sed "s#$R/ProtectedDevices#$R/Devices#" | diff "$B/xattr-before" -
+xcrun simctl --set "$R/ProtectedDevices" delete "$A"; echo "exit $?"   # exit 77: the guard refuses
 xcrun simctl --set "$R/ProtectedDevices" boot "$A"
 xcrun simctl --set "$R/ProtectedDevices" shutdown "$A"
+(cd "$R/ProtectedDevices/$A" && find . | sort) >"$B/tree-booted"       # a boot adds files
 
 # Clone: a pool member of a throwaway prefix, created in the real default set
-# and filled from A, is listed there and boots (init slims it); A is unchanged.
+# (so SIM_LEASE_DEFAULT_SET is unset) and filled from A.
 unset SIM_LEASE_DEFAULT_SET
 SIM_LEASE_PREFIX=pool-rehearsal- sim-lease init --pool-size 1 --runtime "$RUNTIME" \
-  --device-type com.apple.CoreSimulator.SimDeviceType.iPhone-17 --clone-from "$A"
+  --device-type "$TYPE" --clone-from "$A"
 SIM_LEASE_PREFIX=pool-rehearsal- sim-lease status                      # pool-rehearsal-iphone-1, Shutdown
-xcrun simctl --set "$R/ProtectedDevices" list devices | grep -c "$A"   # 1
-xcrun simctl delete "$(xcrun simctl list devices | sed -n 's/.*pool-rehearsal-iphone-1 (\([^)]*\)).*/\1/p')"
+M=$(xcrun simctl list devices | sed -n 's/.*pool-rehearsal-iphone-1 (\([^)]*\)).*/\1/p')
+cat ~/Library/Developer/CoreSimulator/Devices/"$M"/data/rehearsal-marker   # rehearsal (it survived init's boot)
+(cd "$R/ProtectedDevices/$A" && find . | sort) | diff "$B/tree-booted" -   # A unchanged
+xcrun simctl delete "$M"
 
 # Undo, into a set the service has never opened ($R/Back): the first run places
 # A there and asks for a restart; as that set is new, the second run finishes.
@@ -472,8 +501,37 @@ xcrun simctl --set "$R/ProtectedDevices" list devices | grep -c "$A"   # 0
 
 unset SIM_LEASE_DEFAULT_SET SIM_LEASE_PROTECTED_SET SIM_LEASE_BACKUP_DIR SIM_LEASE_PROTECTED_UDIDS
 xcrun simctl --set "$R/Back" delete "$A"
-rm -rf "$R"
+# The real protected sims are where they were, before anything is removed:
+xcrun simctl list devices | grep -E 'EDD04C40|E1C0D127'                # both (Shutdown)
+test ! -e ~/Library/Developer/CoreSimulator/ProtectedDevices && echo 'no protected set yet'
+rm -rf "$R"                                                            # $B stays; remove it by hand later
 ```
+
+The rehearsal passes only if all of these hold:
+
+1. Before it starts, `~/Library/Developer/CoreSimulator/ProtectedDevices` does
+   not exist and nothing has pointed `--set` at it, and `xcrun simctl list
+   devices` lists EDD04C40 and E1C0D127 as Shutdown. Both still hold right
+   before `rm -rf "$R"`.
+2. The staging check lists A while A is still listed in `$R/Devices`: the
+   same UDID in two open sets must not fail the move.
+3. After the rename, `$R/ProtectedDevices` lists A as Shutdown, as a new set
+   (not confused with the staging path it was), and A boots and shuts down
+   there.
+4. Deleting A from `$R/Devices` removes only that folder: the copy's file tree
+   and its marker file match what A held before the move.
+5. `which -a xcrun` shows the guard first and `/usr/bin/xcrun` after it.
+   `sim-lease`'s own delete succeeds, while `xcrun simctl --set
+   "$R/ProtectedDevices" delete A` from the shell exits 77.
+6. The cloned member holds A's marker file, boots (`init` slims it), and keeps
+   the marker after its first boot; A's folder does not change.
+7. The free space shown by `df -h ~` is at least twice the size of the two
+   real folders (a copy plus a tarball each), and `xattr -lr` of the copy
+   matches the original's.
+8. Not covered: the real undo, in which a folder placed in the open default
+   set is listed after a real CoreSimulatorService restart. The rehearsal uses
+   a new set in its place. That matters only if an undo is ever needed;
+   rehearse it with a throwaway simulator when a reboot is convenient.
 
 If a copy is not listed where it should be, the commands say so and stop
 with every original in place: do not do the real move until that is
@@ -495,8 +553,9 @@ sim-lease protect-migrate
 
 1. It refuses before changing anything if one of them is not `Shutdown`, or
    if one is in both sets (an interrupted move: keep the complete copy and
-   remove the other by hand). If the protected set exists and holds device
-   folders, it refuses too; an empty one (left by an undo) is replaced.
+   remove the other by hand). If the protected set's path exists and holds
+   anything but its index (`device_set.plist`) and a `.DS_Store`, it refuses
+   too; an empty one (left by an undo) is replaced.
 2. It copies each device folder into a new staging set (with `ditto`, which
    keeps extended attributes, ACLs and file flags) and checks that the
    staging set lists each copy with the original's name, runtime, device type
@@ -569,10 +628,12 @@ sim-lease init --device duo --clone-from E1C0D127-94F5-4FF6-B9D8-400507B67947
 
 For each missing member, `init` creates it in the default set with
 `simctl create`, with the base's device type and runtime, so the service
-lists it at once under a new UDID. It then replaces the member's data folder
-with a copy of the base's (with `ditto`), checks that both hold the same
-files, and checks that the member lists with its name, the base's type and
-runtime, and `Shutdown`. If a check fails, it deletes the member and stops.
+lists it at once under a new UDID. It copies the base's data folder (with
+`ditto`), checks that the member lists with its name, the base's type and
+runtime, and `Shutdown`, checks that the copy holds the same files as the
+base's, and only then puts the copy in place of the member's data folder. If
+a check fails, it deletes the member and stops. It works on the real default
+set, as `init` does, so it refuses while `SIM_LEASE_DEFAULT_SET` is set.
 Then it slims, cleans and shuts the member down as usual. The base must be
 shut down; it is only read, and the protected set is not changed. The member
 must match the pool's device type and runtime, so pass `--runtime` if the base
@@ -599,10 +660,12 @@ rules out creating them anew. `protect-undo` therefore takes two runs:
    checked folder in the default set. It records this in
    `SIM_LEASE_BACKUP_DIR/protect-undo.pending` and asks for a restart. The
    protected copies stay in place and listed; leave them shut down.
-2. After the restart, the next run checks that the default set lists each
-   placed folder unchanged, then deletes the protected copies with
-   `simctl --set ... delete` (past the guard, as above). Before the restart it
-   changes nothing and asks again.
+2. After the restart, the next run checks that the record names only
+   protected UDIDs, that the default set lists each placed folder unchanged,
+   and that each protected copy is shut down. Then it deletes the protected
+   copies with `simctl --set ... delete` (past the guard, as above). Before the
+   restart it changes nothing and asks again. A record left empty by a first
+   run that stopped early is reported and discarded, and the undo starts over.
 
 The guard keeps refusing their UDIDs in the default set, as before the move.
 The empty protected set directory stays; a later `protect-migrate` replaces

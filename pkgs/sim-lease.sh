@@ -321,6 +321,9 @@ backup_device() {
 # copy of the base's. The protected set is only read.
 clone_from_protected() {
   local source=$1 name=$2 base state runtime type udid dir expected
+  # init finds and slims pool members in the real default set.
+  [[ -z ${SIM_LEASE_DEFAULT_SET:-} ]] ||
+    die "init --clone-from works on the real default set; unset SIM_LEASE_DEFAULT_SET"
   if ! base=$(set_device_dir "$PROTECTED_SET" "$source") || ! set_lists "$PROTECTED_SET" "$source"; then
     die "$source is not in the protected set ($PROTECTED_SET); move it there with 'sim-lease protect-migrate', or check the UDID"
   fi
@@ -338,22 +341,29 @@ clone_from_protected() {
   dir=$(set_device_dir "$DEFAULT_SET" "$udid") || die "the new member $udid has no folder in $DEFAULT_SET"
   if [[ -d $base/data ]]; then
     rm -rf "${dir:?}/.data.partial" "${dir:?}/.data.old"
-    if ! copy_device_folder "$base/data" "$dir/.data.partial" ||
-      [[ $(tree_listing "$base/data") != "$(tree_listing "$dir/.data.partial")" ]]; then
+    if ! copy_device_folder "$base/data" "$dir/.data.partial"; then
       rm -rf "${dir:?}/.data.partial"
       xcrun simctl delete "$udid" || log "warning: cannot delete the unfinished member $udid"
       die "cannot copy the data of $source into $name; deleted the unfinished member"
     fi
-    if [[ -e $dir/data ]]; then
-      mv "$dir/data" "$dir/.data.old"
-    fi
-    mv "$dir/.data.partial" "$dir/data"
-    rm -rf "${dir:?}/.data.old"
   fi
   expected="$name|$runtime|$type|Shutdown"
   if [[ $(device_signature "$DEFAULT_SET" "$udid" || true) != "$expected" ]]; then
+    rm -rf "${dir:?}/.data.partial"
     xcrun simctl delete "$udid" || log "warning: cannot delete the unfinished member $udid"
     die "the new member $udid does not list as '$expected'; deleted it"
+  fi
+  if [[ -d $base/data ]]; then
+    if [[ $(tree_listing "$base/data") != "$(tree_listing "$dir/.data.partial")" ]]; then
+      rm -rf "${dir:?}/.data.partial"
+      xcrun simctl delete "$udid" || log "warning: cannot delete the unfinished member $udid"
+      die "the copy of the data of $source does not hold the same files; deleted the unfinished member $name"
+    fi
+    if [[ -e $dir/data ]]; then
+      mv -T "$dir/data" "$dir/.data.old"
+    fi
+    mv -T "$dir/.data.partial" "$dir/data"
+    rm -rf "${dir:?}/.data.old"
   fi
   log "built $name ($udid) from $source in the protected set"
   printf '%s\n' "$udid"
@@ -389,6 +399,8 @@ finish_undo() {
   mapfile -t entries <"$pending"
   for line in "${entries[@]}"; do
     udid=${line%%|*} expected=${line#*|}
+    is_protected_udid "$udid" ||
+      die "$pending names $udid, which is not a protected UDID; check that file by hand. Nothing was changed"
     actual=$(device_signature "$DEFAULT_SET" "$udid" || true)
     if [[ -z $actual ]]; then
       die "$udid is placed in the default set but not listed there yet: restart CoreSimulatorService while no simulator runs (reboot, or log out and in), then run 'sim-lease protect-undo' again. Nothing was changed"
@@ -434,6 +446,11 @@ cmd_protect() {
   exec 9<>"$QUEUE_LOCK"
   flock -x 9
 
+  if [[ $direction == undo && -f $(undo_pending_file) && ! -s $(undo_pending_file) ]]; then
+    # A first run that stopped before placing anything.
+    log "nothing was pending from an earlier protect-undo (its record is empty); starting over"
+    rm -f "$(undo_pending_file)"
+  fi
   if [[ $direction == undo && -f $(undo_pending_file) ]]; then
     ((DRY_RUN)) && {
       log "would finish the undo started earlier: delete the protected copies once the default set lists the placed folders"
@@ -475,11 +492,17 @@ cmd_protect() {
     return 0
   fi
   if [[ $direction == migrate && -e $to ]]; then
-    for dir in "$to"/*/; do
-      [[ -d $dir ]] && die "$to already exists and holds device folders; CoreSimulatorService lists no device added to a set it has open. Move them away by hand and rerun"
+    # An empty leftover (an earlier undo) is replaced by the staging set; it
+    # may hold only the set's index and Finder's .DS_Store.
+    for dir in "$to"/* "$to"/.*; do
+      case ${dir##*/} in
+        . | .. | device_set.plist | .DS_Store) ;;
+        '*' | '.*') [[ -e $dir ]] || continue ;&
+        *) die "$to already exists and holds ${dir##*/}; move it away by hand and rerun (nothing was changed)" ;;
+      esac
     done
-    # An empty leftover (an earlier undo): replaced by the staging set.
-    rm -rf "${to:?}"
+    rm -f "$to/device_set.plist" "$to/.DS_Store"
+    rmdir "$to" || die "cannot remove the empty $to"
   fi
 
   remove_stale_staging
@@ -499,6 +522,9 @@ cmd_protect() {
     actual=$(device_signature "$staging" "$udid" || true)
     [[ $actual == "${expected[$udid]}" ]] ||
       die "the copy of $udid in the staging set lists as '${actual:-nothing}', not '${expected[$udid]}'; removed it, the original is untouched"
+    dir=$(set_device_dir "$from" "$udid")
+    [[ $(tree_listing "$dir") == "$(tree_listing "$staging/${dir##*/}")" ]] ||
+      die "the copy of $udid in the staging set does not hold the same files as the original; removed it, the original is untouched"
   done
   for udid in "${moves[@]}"; do
     dir=$(set_device_dir "$from" "$udid")
@@ -514,14 +540,14 @@ cmd_protect() {
   done
 
   if [[ $direction == migrate ]]; then
-    mv "$staging" "$to" || die "cannot rename the staging set to $to; the originals are untouched"
+    mv -T "$staging" "$to" || die "cannot rename the staging set to $to; the originals are untouched"
     PROTECT_STAGING=
     for udid in "${moves[@]}"; do
       actual=$(device_signature "$to" "$udid" || true)
       if [[ $actual != "${expected[$udid]}" ]]; then
         # The service has had this path open before (it cannot be told to
         # look again without a restart): take the copies away again.
-        mv "$to" "$staging" && PROTECT_STAGING=$staging
+        mv -T "$to" "$staging" && PROTECT_STAGING=$staging
         die "$to_name does not list the copy of $udid ('${actual:-nothing}'): CoreSimulatorService has had $to open before. Restart it while no simulator runs (reboot, or log out and in), then rerun; the originals are untouched"
       fi
     done
@@ -542,7 +568,7 @@ cmd_protect() {
   mkdir -p "$to"
   for udid in "${moves[@]}"; do
     dir=$(set_device_dir "$staging" "$udid")
-    mv "$dir" "$to/${dir##*/}" || die "cannot place $udid in $to"
+    mv -T "$dir" "$to/${dir##*/}" || die "cannot place $udid in $to"
     printf '%s|%s\n' "$udid" "${expected[$udid]}" >>"$(undo_pending_file)"
     log "placed $udid in $to_name ($to)"
   done
@@ -1181,6 +1207,13 @@ while (($#)); do
 done
 
 select_device
+
+# These end in sim-lease's own deletes of protected UDIDs past the guard, or
+# copy one's data: never from inside a lease.
+if [[ -n ${SIM_LEASE_TOKEN:-} ]] &&
+  [[ $COMMAND == protect-migrate || $COMMAND == protect-undo || -n $CLONE_FROM ]]; then
+  die "$COMMAND${CLONE_FROM:+ --clone-from} cannot run inside a sim-lease lease (SIM_LEASE_TOKEN is set); run it from a shell outside any lease"
+fi
 
 case $COMMAND in
   init)
