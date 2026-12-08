@@ -362,6 +362,30 @@ outside xcodebuild -destination='platform=iOS Simulator,id='"$IPHONE_1" test
 expect_refused 'xcodebuild -destination=SPEC on a leased sim'
 outside xcrun xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
 expect_refused 'xcrun xcodebuild -destination on a leased sim'
+outside xcrun -sdk iphonesimulator xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcrun -sdk iphonesimulator xcodebuild -destination on a leased sim'
+# Every specifier counts, not only the first or the last.
+outside xcodebuild -destination 'generic/platform=iOS' -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'a leased id= after a generic destination'
+outside xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" -destination 'generic/platform=iOS' test
+expect_refused 'a leased id= before a generic destination'
+# The double-dash spelling, and quoted values, name the same sim.
+outside xcodebuild --destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcodebuild --destination SPEC on a leased sim'
+outside xcodebuild --destination='platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused 'xcodebuild --destination=SPEC on a leased sim'
+outside xcodebuild -destination 'platform=iOS Simulator,id="'"$IPHONE_1"'"' test
+expect_refused 'xcodebuild with a double-quoted leased id'
+outside xcodebuild -destination "platform=iOS Simulator,id='$IPHONE_1'" test
+expect_refused 'xcodebuild with a single-quoted leased id'
+outside xcodebuild -destination 'platform=iOS Simulator,name="pool-test-iphone-1"' test
+expect_refused 'xcodebuild with a double-quoted leased name'
+# Another live lease's token does not open this lease's sim.
+fake_lease "$IPHONE_2" '{name: "pool-test-iphone-2", state: "running", token: "feedfacefeedfacefeedfacefeedface"}'
+outside env SIM_LEASE_TOKEN=feedfacefeedfacefeedfacefeedface \
+  xcodebuild -destination 'platform=iOS Simulator,id='"$IPHONE_1" test
+expect_refused "xcodebuild on a leased sim with another lease's token"
+drop_fake_lease "$IPHONE_2"
 grep -q "$IPHONE_1" "$XCRUN_TRACE" && fail "a refused xcodebuild reached the real tool: $(cat "$XCRUN_TRACE")"
 outside xcodebuild -destination 'platform=iOS Simulator,id='"$OTHER" build
 [[ $RC -eq 0 ]] || fail "xcodebuild on a non-pool sim was blocked: $OUT"
@@ -393,6 +417,10 @@ outside xcrun simctl erase 'GBO Wallet VM-test'
 expect_refused 'simctl erase on GBO Wallet VM-test by name'
 outside xcodebuild -destination 'platform=iOS Simulator,name=iPhone Duo' test
 expect_refused 'xcodebuild on the base iPhone Duo by name'
+outside xcodebuild -destination 'platform=iOS Simulator,name="iPhone Duo"' test
+expect_refused 'xcodebuild on the base iPhone Duo by double-quoted name'
+outside xcodebuild --destination "platform=iOS Simulator,id='$GBO'" test
+expect_refused 'xcodebuild --destination on GBO Wallet by single-quoted UDID'
 # The lease token does not open a blocklisted sim either.
 outside env SIM_LEASE_TOKEN="$(jq -r .token "$TMP/state/pool-test-/leases/$IPHONE_1")" \
   xcrun simctl boot "$DUO_BASE"
@@ -409,7 +437,7 @@ wait "$LEASE_PID" || fail "the lease failed: $(cat "$TMP/lease.out")"
 LEASE_PID=
 [[ $(state_of "$IPHONE_1") == Shutdown ]] || fail "the lease left its sim $(state_of "$IPHONE_1")"
 grep -q "^simctl uninstall $IPHONE_1 Holder" "$XCRUN_TRACE" || fail "release did not wipe the holder's app"
-grep -q 'refused 16 calls on this sim from outside the lease' "$TMP/lease.out" ||
+grep -q 'refused 25 calls on this sim from outside the lease' "$TMP/lease.out" ||
   fail "release did not report the refused calls: $(cat "$TMP/lease.out")"
 [[ -z $(ls -A "$TMP/state/pool-test-/leases") ]] || fail "lease records left"
 

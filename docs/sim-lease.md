@@ -190,9 +190,13 @@ While any lease is live, a simctl call through a shim:
   pool members, and everything when no lease is live are not affected.
 
 `xcodebuild` (run directly, or as `xcrun xcodebuild`) is checked the same way
-by its `-destination` specifiers (`-destination SPEC` or `-destination=SPEC`):
-an `id=` naming a leased UDID, or a `name=` naming a leased pool sim, without
-that lease's token, fails with exit status 77. A destination without a device
+by every one of its `-destination` specifiers (`-destination SPEC` or
+`-destination=SPEC`, also spelled with `--`): an `id=` naming a leased UDID,
+or a `name=` naming a leased pool sim, without that lease's token, fails with
+exit status 77. A value may be in one pair of quotes (`id="UDID"`). UDIDs
+match in any case; names match exactly, because simulator names are
+case-sensitive (`name=Pool-Iphone-1` is a different simulator, if one
+exists). A destination without a device
 (`generic/platform=iOS`), other simulators, and every other xcodebuild call
 pass unchanged to the next `xcodebuild` on `PATH`. Inside a lease, build and
 test with `-destination "platform=iOS Simulator,id=$SIM_UDID"`.
@@ -336,8 +340,8 @@ Booted/orphan reports label it `protected` rather than `external/orphan`.
 `init`, `run`, orphan cleanup, and `undo` all enforce this boundary.
 
 The guard shims enforce it for other programs too: any simctl call or
-xcodebuild destination that names a protected UDID (any case), or the name of
-a built-in protected sim (`GBO Wallet VM-test`, `iPhone Duo`), fails with exit
+xcodebuild destination that names a protected UDID (any case), or the exact
+name of a built-in protected sim (`GBO Wallet VM-test`, `iPhone Duo`), fails with exit
 status 77, with or without a live lease. The pooled iPhone Duo
 (`pool-duo-N`, `--device duo`) is a pool member and is not affected. Like
 every guard check, this covers only calls that find the shims on `PATH`.

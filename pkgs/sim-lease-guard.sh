@@ -485,22 +485,24 @@ trim() {
   printf '%s' "${text%"${text##*[![:space:]]}"}"
 }
 
-# check_xcodebuild ARG...: the arguments after `xcodebuild`. Each
-# -destination specifier (`-destination SPEC` or `-destination=SPEC`, SPEC a
-# comma-separated list of KEY=VALUE) is checked by its id= and name= values:
-# a protected sim is refused always, and a leased sim unless this process
-# holds that lease. Specifiers without a device (generic/platform=iOS) pass.
+# check_xcodebuild ARG...: the arguments after `xcodebuild`. Every
+# -destination specifier (`-destination SPEC` or `-destination=SPEC`, also
+# with `--`; SPEC a comma-separated list of KEY=VALUE, a value optionally in
+# one pair of quotes) is checked by its id= and name= values: a protected sim
+# is refused always, and a leased sim unless this process holds that lease.
+# UDIDs match in any case; names match exactly, as simulator names are
+# case-sensitive. Specifiers without a device (generic/platform=iOS) pass.
 check_xcodebuild() {
   local -a args=("$@") specs=() fields=() ids=() names=()
   local i=0 spec field key value index
   while ((i < ${#args[@]})); do
     case ${args[i]} in
-      -destination)
+      -destination | --destination)
         specs+=("${args[i + 1]:-}")
         i=$((i + 2))
         ;;
-      -destination=*)
-        specs+=("${args[i]#-destination=}")
+      -destination=* | --destination=*)
+        specs+=("${args[i]#*destination=}")
         i=$((i + 1))
         ;;
       *) i=$((i + 1)) ;;
@@ -513,6 +515,12 @@ check_xcodebuild() {
       [[ $field == *=* ]] || continue
       key=$(trim "${field%%=*}")
       value=$(trim "${field#*=}")
+      # One pair of surrounding quotes, as in id="UDID" or name='NAME'.
+      if ((${#value} >= 2)); then
+        case $value in
+          \"*\" | \'*\') value=$(trim "${value:1:${#value}-2}") ;;
+        esac
+      fi
       [[ -n $value ]] || continue
       case ${key,,} in
         id) ids+=("$value") ;;
