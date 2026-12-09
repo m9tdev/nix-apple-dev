@@ -26,8 +26,8 @@ in
     };
     sdk = {
       enable = lib.mkEnableOption ''
-        the iOS SDK, built from Xcode_27.xip and linked for SwiftPM.
-        Add the xip to the Nix store first (nix-store --add-fixed sha256 Xcode_27.xip),
+        the iOS SDK, built from Xcode_27.2.xip and linked for SwiftPM.
+        Add the xip to the Nix store first (nix-store --add-fixed sha256 Xcode_27.2.xip),
         or the switch fails with instructions'';
       package = lib.mkOption {
         type = lib.types.package;

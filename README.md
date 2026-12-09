@@ -23,7 +23,7 @@ without exposing the upstream fleet-management CLI. See
 | ipsw 3.1.736 | built from source (newer than nixpkgs, whose version cannot sign in to Apple any more) |
 | xtool's Linux linker toolset | release tarball, pinned by hash (xtool would download it) |
 | upstream scripts | pinned revision, patched to call the tools above from `PATH` (`patches/`) |
-| iOS SDK (`ios-sdk`) | built by Nix from your own `Xcode_27.xip` (a `requireFile`: Nix cannot download it). Only the SDK (1.2 GB) is kept; Xcode.app is never stored. |
+| iOS SDK (`ios-sdk`) | built by Nix from your own `Xcode_27.2.xip` (a `requireFile`: Nix cannot download it). Only the SDK (1.2 GB) is kept; Xcode.app is never stored. |
 
 Everything is in the Nix store. `$HOME` only has links to the SDK for SwiftPM.
 The SDK is unfree (Apple's files): never push it to a public binary cache.
@@ -39,7 +39,7 @@ Choose one of these ways. The NixOS and home-manager modules can be used togethe
 nix-apple-dev.homeManagerModules.default
 
 programs.apple-dev.enable = true;
-programs.apple-dev.sdk.enable = true;  # first: nix-store --add-fixed sha256 Xcode_27.xip
+programs.apple-dev.sdk.enable = true;  # first: nix-store --add-fixed sha256 Xcode_27.2.xip
 ```
 
 ### NixOS module
@@ -83,12 +83,12 @@ SwiftPM packages with C targets need `apple-dev` (C files do not get `SDKROOT`).
 
 ## Set up the SDK (one time per host)
 
-1. Get Xcode 27.0 (its Swift matches 6.4). Download it in a browser
+1. Get Xcode 27.2 (its Swift matches 6.4). Download it in a browser
    (<https://developer.apple.com/download/all/?q=Xcode>), or run
    `nix run github:m9tdev/nix-apple-dev#ipsw -- download dev --more --output ~/Downloads`
    (Apple ID + 2FA).
 2. Add it to the Nix store, then delete the download:
-   `nix-store --add-fixed sha256 ~/Downloads/Xcode_27.xip`
+   `nix-store --add-fixed sha256 ~/Downloads/Xcode_27.2.xip`
 3. `apple-dev-setup`
    This builds the SDK (about 2 minutes; xtool unpacks the xip to about 10 GB of
    temporary space) and registers it. At the end, `swift sdk list` shows `darwin`.
@@ -210,9 +210,10 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
   `<endian.h>` (the SDK's `Endian.h`) or `<openssl/crypto.h>` (a pod's
   `OpenSSL.framework`) find their file through lowercase links in directories
   searched last, as they do on macOS.
-- The SDK is Xcode 27.0's. Code that needs the 27.1 SDK but tests only the
-  Swift version (Expo SDK 58's dev launcher: `compiler(>=6.4)` around iOS 27.1
-  API; both Xcodes have Swift 6.4) doesn't compile against it.
+- The SDK is Xcode 27.2's, so code that guards iOS 27.1 API with only a
+  Swift version check (Expo SDK 58's dev launcher: `compiler(>=6.4)` around
+  `axisBehavior`) compiles. The Linux Swift 6.4.0 reads the SDK's interfaces,
+  which Xcode 27.2's Swift 6.4.2 wrote.
 - If the Linux ibtool can't compile a launch storyboard, the app gets a plain
   `UILaunchScreen`, and an icon set without images gives no icon, as in Xcode.
 - Old copies in `~/.local/bin` (xtool, ipsw) or `~/pymobile3-venv`, from an

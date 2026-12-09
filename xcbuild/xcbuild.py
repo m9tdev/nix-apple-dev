@@ -612,7 +612,7 @@ class Build:
         p = t["project"]
         sdk_version = os.path.basename(os.path.realpath(self.sdkroot))
         m = re.search(r'(\d+\.\d+)', sdk_version)
-        sdkv = m.group(1) if m else "27.0"
+        sdkv = m.group(1) if m else "27.2"
         plat = self.platform
         s = Settings({"sdk": plat + sdkv, "arch": "arm64", "config": self.config, "variant": "normal"})
         tt = os.path.join(self.obj_root, p["name"] + ".build", self.config + "-" + plat, t["name"] + ".build")
