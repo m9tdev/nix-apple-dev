@@ -15,6 +15,7 @@ cleanup() {
   local pid
   for pid in "${HOLDERS[@]}"; do
     kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
   done
   rm -rf "$TMP"
 }
@@ -146,7 +147,7 @@ assert_no_mutation
 hold() {
   local udid=$1
   mkdir -p "$TMP/state/pool-test-/locks"
-  flock "$TMP/state/pool-test-/locks/$udid.lock" sleep 60 &
+  (exec 9>"$TMP/state/pool-test-/locks/$udid.lock" && flock 9 && exec sleep 60) &
   HOLDERS+=("$!")
 }
 release_holders() {

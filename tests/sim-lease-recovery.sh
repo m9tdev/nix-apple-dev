@@ -21,6 +21,7 @@ cleanup() {
   local pid
   for pid in "${HOLDERS[@]}"; do
     kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
   done
   rm -rf "$TMP"
 }
@@ -237,7 +238,7 @@ stale_lease() {
 hold() {
   local udid=$1 name=$2
   mkdir -p "$LEASES" "$LOCKS"
-  flock "$LOCKS/$udid.lock" sleep 60 &
+  (exec 9>"$LOCKS/$udid.lock" && flock 9 && exec sleep 60) &
   HOLDERS+=("$!")
   jq -n --arg udid "$udid" --arg name "$name" --argjson pid "$!" \
     '{udid: $udid, name: $name, pid: $pid, state: "running", started: "2026-01-01T00:00:00Z"}' \
@@ -337,7 +338,7 @@ assert_no_violation
 #    ownership, not the recorded PID, decides.
 devices Booted Shutdown
 mkdir -p "$LOCKS"
-flock "$LOCKS/$IPHONE_1.lock" sleep 60 &
+(exec 9>"$LOCKS/$IPHONE_1.lock" && flock 9 && exec sleep 60) &
 HOLDERS+=("$!")
 sleep 0.3
 stale_lease "$IPHONE_1" pool-test-iphone-1
