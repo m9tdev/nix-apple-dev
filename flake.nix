@@ -52,7 +52,7 @@
                 p:
                 builtins.elem (nixpkgs.lib.getName p) [
                   "ios-sdk"
-                  "Xcode_27.xip"
+                  "Xcode_27.2.xip"
                 ];
             }
           )
@@ -172,7 +172,7 @@
             setup = {
               type = "app";
               program = "${p.apple-dev}/bin/apple-dev-setup";
-              meta.description = "Build the iOS SDK from Xcode_27.xip in the Nix store and link it for SwiftPM";
+              meta.description = "Build the iOS SDK from Xcode_27.2.xip in the Nix store and link it for SwiftPM";
             };
             usbmuxd = {
               type = "app";

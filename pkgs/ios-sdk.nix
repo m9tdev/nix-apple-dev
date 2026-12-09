@@ -1,7 +1,7 @@
 # The iOS/macOS SDK bundle for SwiftPM ("darwin"), built from Xcode.xip.
 #
 # The xip is a requireFile: Nix cannot download it (Apple ID). Add it once:
-#   nix-store --add-fixed sha256 Xcode_27.xip
+#   nix-store --add-fixed sha256 Xcode_27.2.xip
 # xtool unpacks it in the build directory and keeps only the parts its SDK
 # builder needs (`SDKBuilder.wanted`); Xcode.app is never stored.
 # Then the same steps as upstream's installer: xtool sdk build + install, and
@@ -25,18 +25,18 @@
 }:
 
 let
-  xcodeVersion = "27.0";
+  xcodeVersion = "27.2";
   xip = requireFile {
-    name = "Xcode_27.xip";
+    name = "Xcode_27.2.xip";
     url = "https://developer.apple.com/download/all/?q=Xcode%2027";
-    # Xcode 27.0 (its Swift matches the 6.4 toolchain)
-    sha256 = "6a270c53a5a0c5e0ac78125342d44c3cfff2716ec390373cd5e30834d80a67c3";
+    # Xcode 27.2 (build 27B52)
+    sha256 = "c28b05526225394fa4017d7f9919c1c898822713edca68872cb4701599f01978";
     message = ''
       Nix cannot download Xcode (it needs an Apple ID sign-in).
-      1. Download Xcode 27.0 from https://developer.apple.com/download/all/?q=Xcode
+      1. Download Xcode 27.2 from https://developer.apple.com/download/all/?q=Xcode
          (or: nix run github:m9tdev/nix-apple-dev#ipsw -- download dev --more)
       2. Add it to the Nix store:
-           nix-store --add-fixed sha256 Xcode_27.xip
+           nix-store --add-fixed sha256 Xcode_27.2.xip
          After that you can delete the downloaded file.
     '';
   };

@@ -31,7 +31,7 @@ else:
     sdkp = os.path.join(DEV, "Platforms", name + ".platform", "Developer/SDKs", name + ".sdk")
 plat = os.path.join(DEV, "Platforms", name + ".platform")
 if show:
-    ver = "27.0"
+    ver = "27.2"
     try:
         import json
         ver = json.load(open(os.path.join(sdkp, "SDKSettings.json")))["Version"]

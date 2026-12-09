@@ -30,7 +30,7 @@ let
     # 1. The SDK. It is not a dependency of this package, so apple-dev works
     #    before Xcode.xip is in the store. Build it now (from this flake's own
     #    source and lock) and keep it as a GC root.
-    echo "building the iOS SDK (needs Xcode_27.xip in the Nix store; about 2 minutes)"
+    echo "building the iOS SDK (needs Xcode_27.2.xip in the Nix store; about 2 minutes)"
     sdk=$(nix build --no-link --print-out-paths "path:${flakeSrc}#ios-sdk")
     mkdir -p "$state"
     nix-store --add-root "$state/ios-sdk" --realise "$sdk" >/dev/null
