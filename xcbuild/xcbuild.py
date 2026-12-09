@@ -26,7 +26,7 @@ import argparse, fcntl, glob, hashlib, json, os, plistlib, re, shlex, shutil, si
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from xcode_version import XCODE_BUILD, XCODE_VERSION_NUMBER
+import xcode_version
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUBY = os.environ.get("XCBUILD_RUBY", "ruby")
@@ -524,6 +524,7 @@ class Build:
         self.clean = a.clean
         self.ours = set()  # see Steps.ours
         self.devdir = a.developer_dir
+        self.xcode = xcode_version.read(self.devdir)  # the Xcode the SDK comes from
         # iphoneos (a device) or iphonesimulator, as xcodebuild -sdk; PLATFORMS has their names
         self.platform = a.platform
         self.platform_dir = os.path.join(self.devdir, "Platforms/%s.platform" % PLATFORMS[a.platform])
@@ -648,8 +649,8 @@ class Build:
             "USE_HEADERMAP": "YES", "HEADERMAP_INCLUDES_PROJECT_HEADERS": "YES",
             "ALWAYS_SEARCH_USER_PATHS": "NO", "ENABLE_BITCODE": "NO", "CODE_SIGNING_ALLOWED": "NO",
             "CODE_SIGNING_REQUIRED": "NO", "EXPANDED_CODE_SIGN_IDENTITY": "", "COMPILER_INDEX_STORE_ENABLE": "NO",
-            "XCODE_VERSION_MAJOR": XCODE_VERSION_NUMBER, "XCODE_VERSION_MINOR": XCODE_VERSION_NUMBER,
-            "XCODE_VERSION_ACTUAL": XCODE_VERSION_NUMBER, "XCODE_PRODUCT_BUILD_VERSION": XCODE_BUILD, "DEPLOYMENT_TARGET_SETTING_NAME": "IPHONEOS_DEPLOYMENT_TARGET",
+            "XCODE_VERSION_MAJOR": self.xcode.major_number, "XCODE_VERSION_MINOR": self.xcode.minor_number,
+            "XCODE_VERSION_ACTUAL": self.xcode.actual_number, "XCODE_PRODUCT_BUILD_VERSION": self.xcode.build, "DEPLOYMENT_TARGET_SETTING_NAME": "IPHONEOS_DEPLOYMENT_TARGET",
             "IPHONEOS_DEPLOYMENT_TARGET": "15.1", "TARGETED_DEVICE_FAMILY": "1,2", "VALID_ARCHS": "arm64",
             "SWIFT_VERSION": "5.0", "SWIFT_PLATFORM_TARGET_PREFIX": "ios", "LLVM_TARGET_TRIPLE_VENDOR": "apple",
             "LLVM_TARGET_TRIPLE_OS_VERSION": "ios$(IPHONEOS_DEPLOYMENT_TARGET)",
@@ -1329,7 +1330,7 @@ class Build:
             d["UIDeviceFamily"] = [int(x) for x in s.get("TARGETED_DEVICE_FAMILY", "1").split(",") if x.strip()]
             d["UIRequiredDeviceCapabilities"] = d.get("UIRequiredDeviceCapabilities") or ["arm64"]
             d.update({"DTPlatformName": self.platform, "DTPlatformVersion": s.get("SDK_VERSION"),
-                      "DTSDKName": s.get("SDK_NAME"), "DTSDKBuild": "", "DTXcode": XCODE_VERSION_NUMBER, "DTXcodeBuild": XCODE_BUILD,
+                      "DTSDKName": s.get("SDK_NAME"), "DTSDKBuild": "", "DTXcode": self.xcode.actual_number, "DTXcodeBuild": self.xcode.build,
                       "DTCompiler": "com.apple.compilers.llvm.clang.1_0", "DTPlatformBuild": "", "BuildMachineOSBuild": ""})
         else:
             d.setdefault("CFBundlePackageType", "BNDL")

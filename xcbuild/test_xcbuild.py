@@ -168,14 +168,64 @@ class Lipo(unittest.TestCase):
             self.assertEqual(read(out), i386)
 
 
+def fake_sdk(root, version="27.2", build="27B52"):
+    """An ios-sdk output in root (version.plist next to darwin.artifactbundle), registered
+    through a link as apple-dev-setup does; returns the Developer directory through the link."""
+    sdk = os.path.join(root, "store/ios-sdk")
+    os.makedirs(os.path.join(sdk, "darwin.artifactbundle/Developer"))
+    if version is not None:
+        write(os.path.join(sdk, "version.plist"), plistlib.dumps(
+            {"CFBundleShortVersionString": version, "ProductBuildVersion": build, "CFBundleVersion": "1"}))
+    os.makedirs(os.path.join(root, "swift-sdks"))
+    os.symlink(os.path.join(sdk, "darwin.artifactbundle"), os.path.join(root, "swift-sdks/darwin.artifactbundle"))
+    return os.path.join(root, "swift-sdks/darwin.artifactbundle/Developer")
+
+
 class XcodeVersion(unittest.TestCase):
+    """The stand-ins report the Xcode of the SDK in use, from the version.plist that the
+    ios-sdk package keeps next to darwin.artifactbundle."""
+
+    def xcodebuild_version(self, dev):
+        return subprocess.run([sys.executable, os.path.join(BIN, "xcodebuild"), "-version"],
+                              env=dict(os.environ, DEVELOPER_DIR=dev), capture_output=True, text=True)
+
     def test_xcodebuild_version(self):
-        r = tool("xcodebuild", "-version")
-        self.assertEqual(r.stdout, "Xcode %s\nBuild version %s\n" % (xv.XCODE_VERSION, xv.XCODE_BUILD))
+        with tempfile.TemporaryDirectory() as d:
+            r = self.xcodebuild_version(fake_sdk(d))
+            self.assertEqual(r.stdout, "Xcode 27.2\nBuild version 27B52\n")
+            self.assertEqual(r.returncode, 0)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.xcodebuild_version(fake_sdk(d, "26.0.1", "17A400")).stdout,
+                             "Xcode 26.0.1\nBuild version 17A400\n")
         self.assertNotEqual(tool("xcodebuild", "build").returncode, 0)
 
-    def test_number(self):
-        self.assertEqual(xv.XCODE_VERSION_NUMBER, "%02d%s0" % tuple(int(n) for n in xv.XCODE_VERSION.split(".")[:2]))
+    def test_no_version_plist(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.xcodebuild_version(fake_sdk(d, version=None))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("version.plist", r.stderr)
+            self.assertEqual(r.stdout, "")
+
+    def test_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(xv.read(fake_sdk(d)), xv.XcodeVersion("27.2", "27B52"))
+
+    def test_numbers(self):
+        # as Xcode's build settings: major ends in 00, minor in 0, actual has the patch digit
+        for version, major, minor, actual in [("27.2", "2700", "2720", "2720"),
+                                              ("27.2.1", "2700", "2720", "2721"),
+                                              ("27", "2700", "2700", "2700"),
+                                              ("9.4", "0900", "0940", "0940")]:
+            v = xv.XcodeVersion(version, "B")
+            self.assertEqual((v.major_number, v.minor_number, v.actual_number), (major, minor, actual), version)
+
+    def test_build_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = make_build(d, {}, [])
+            s = b.settings(b.targets["Lib"])
+            self.assertEqual([s.get(k) for k in ("XCODE_VERSION_MAJOR", "XCODE_VERSION_MINOR",
+                                                 "XCODE_VERSION_ACTUAL", "XCODE_PRODUCT_BUILD_VERSION")],
+                             ["2700", "2720", "2720", "27B52"])
 
 
 class ProjectCache(unittest.TestCase):
@@ -673,6 +723,7 @@ class AppTargets(unittest.TestCase):
                     d = plistlib.loads(read(os.path.join(s.get("BUILT_PRODUCTS_DIR"), s.get("WRAPPER_NAME"), "Info.plist")))
                     self.assertEqual(d["CFBundleSupportedPlatforms"], [name])
                     self.assertEqual(d["DTPlatformName"], platform)
+                    self.assertEqual((d["DTXcode"], d["DTXcodeBuild"]), ("2720", "27B52"))
                     self.assertEqual(d["CFBundlePackageType"], "APPL" if t == "App" else "XPC!")
 
     def test_bundle_id_override_follows_into_extension(self):
@@ -1097,6 +1148,7 @@ def make_build(root, settings, sources, phases=(), clean=False, platform="iphone
     b.a = types.SimpleNamespace(clean=clean, bundle_id=None)
     b.config, b.clean = "Debug", clean
     b.devdir = os.path.join(root, "Developer")
+    b.xcode = xv.XcodeVersion("27.2", "27B52")
     b.platform = platform
     b.platform_dir = os.path.join(b.devdir, "Platforms/%s.platform" % x.PLATFORMS[platform])
     b.sdkroot = os.path.join(b.devdir, "SDKs", "%s27.0.sdk" % x.PLATFORMS[platform])

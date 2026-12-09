@@ -101,6 +101,19 @@ After `nix-collect-garbage` the xip can be gone; the SDK stays (setup makes it a
 GC root). To build the SDK again (for example after an update of this flake),
 add the xip to the store again.
 
+### Upgrading from the Xcode 27.0 SDK
+
+This flake now builds the SDK from Xcode 27.2, so an update needs
+`Xcode_27.2.xip` in the store (steps 1 and 2 above):
+
+- home-manager with `programs.apple-dev.sdk.enable`: the switch fails with the
+  download instructions until the new xip is in the store.
+- `apple-dev-setup`: the registered 27.0 SDK keeps working until you add the
+  new xip and run `apple-dev-setup` again, which builds and registers 27.2.
+
+After that, the old `Xcode_27.xip` is no longer needed: it is removed by the
+next `nix-collect-garbage` (or `nix-store --delete` its path).
+
 ## Sign and install
 
 With a paid account, an App Store Connect API key signs the app. You do not
@@ -187,6 +200,8 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
 - Node.js and `npx` come from the host: apple-dev doesn't include them.
 - macOS tools that pods and React Native call (`xcrun`, `xcodebuild -version`,
   `otool`, `lipo`, `ditto`, `codesign`, `ipconfig`) have small Linux stand-ins;
+  `xcodebuild -version`, the `XCODE_VERSION_*` build settings and `DTXcode`
+  report the Xcode that the SDK in use was built from (its `version.plist`);
   `plutil` comes with the Swift toolchain. Signing happens afterwards with
   `sign-dev.sh`. `xcrun --sdk X clang` gives clang that SDK's target, sysroot
   and linker, as Xcode's clang has by default; without `--sdk` the SDK is
