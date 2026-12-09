@@ -39,6 +39,33 @@ else
   echo 'shellcheck: not installed, skipped'
 fi
 
+# leftovers DIR: the PIDs of processes still running from a test run whose
+# TMPDIR was DIR (on Linux by their environment, else by their command line).
+leftovers() {
+  if [[ -d /proc/self ]]; then
+    grep -lsxzF "TMPDIR=$1" /proc/[0-9]*/environ | cut -d/ -f3 || true
+  else
+    pgrep -f -- "$1" || true
+  fi
+}
+
+# Each test runs with its own TMPDIR, and must leave no process behind: a
+# background helper it started and did not stop would run on after it.
 for test in protected devices recovery guard protected-set; do
-  bash "$ROOT/tests/sim-lease-$test.sh" "$TMP/sim-lease"
+  mkdir -p "$TMP/runs/$test"
+  run_tmp=$(cd "$TMP/runs/$test" && pwd -P)
+  TMPDIR=$run_tmp bash "$ROOT/tests/sim-lease-$test.sh" "$TMP/sim-lease"
+  for _ in $(seq 50); do
+    left=$(leftovers "$run_tmp")
+    [[ -n $left ]] || break
+    sleep 0.1
+  done
+  if [[ -n $left ]]; then
+    echo "sim-lease-$test.sh left processes running:" >&2
+    # shellcheck disable=SC2086
+    ps -o pid=,args= -p $left >&2 || true
+    # shellcheck disable=SC2086
+    kill $left 2>/dev/null || true
+    exit 1
+  fi
 done

@@ -31,19 +31,37 @@ TMP=$(cd "$(mktemp -d)" && pwd -P)
 LEASE_PID=
 HOLDER=
 DAEMON=
+# stop PID...: kill each process and wait until it is gone, whether it is
+# this shell's child (reaped here) or not (started by a lease's command).
+stop() {
+  local pid
+  [[ $# -gt 0 ]] || return 0
+  kill "$@" 2>/dev/null || true
+  for pid in "$@"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  for _ in $(seq 100); do
+    kill -0 "$@" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -9 "$@" 2>/dev/null || true
+}
+# Every background helper is stopped on the way out, whether the test passed,
+# failed or was interrupted.
 cleanup() {
+  local pids=()
   touch "$TMP/go" "$TMP/go-8" "$TMP/q9/go" "$TMP/q10/go" "$TMP/fake/resume" 2>/dev/null || true
-  [[ ! -f $TMP/bg.pids ]] || xargs kill <"$TMP/bg.pids" 2>/dev/null || true
-  [[ ! -f $TMP/q9/daemon.pid ]] || kill "$(cat "$TMP/q9/daemon.pid")" 2>/dev/null || true
-  [[ -z $HOLDER ]] || kill "$HOLDER" 2>/dev/null || true
-  [[ -z $DAEMON ]] || kill "$DAEMON" 2>/dev/null || true
-  if [[ -n $LEASE_PID ]]; then
-    kill "$LEASE_PID" 2>/dev/null || true
-    wait "$LEASE_PID" 2>/dev/null || true
-  fi
+  [[ ! -f $TMP/bg.pids ]] || mapfile -t pids <"$TMP/bg.pids"
+  [[ ! -f $TMP/q9/daemon.pid ]] || pids+=("$(cat "$TMP/q9/daemon.pid")")
+  [[ -z $HOLDER ]] || pids+=("$HOLDER")
+  [[ -z $DAEMON ]] || pids+=("$DAEMON")
+  [[ -z $LEASE_PID ]] || pids+=("$LEASE_PID")
+  stop "${pids[@]}"
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$TMP/bin" "$TMP/state" "$TMP/fake/apps" "$TMP/fake/slim"
 export SIM_LEASE_PREFIX=pool-test-
 export SIM_LEASE_STATE_DIR=$TMP/state
@@ -767,10 +785,11 @@ in_lease() {
   OUT=$(cat "$Q/$N.out")
   RC=$(cat "$Q/$N.rc")
 }
-# in_lease_bg COMMAND...: the lease's command starts COMMAND in the background.
+# in_lease_bg COMMAND...: the lease's command starts COMMAND in the background
+# (exec: its PID is the one recorded in bg.pids, and stopped by kill_bg).
 in_lease_bg() {
   N=$((N + 1))
-  printf '%q ' "$@" >"$Q/$N.tmp"
+  printf 'exec %s\n' "$(printf '%q ' "$@")" >"$Q/$N.tmp"
   mv "$Q/$N.tmp" "$Q/$N.bg"
 }
 # from_outside ARG...: the same request, from a session outside any lease.
@@ -788,8 +807,10 @@ end_lease() {
   LEASE_PID=
 }
 kill_bg() {
+  local pids=()
   [[ -f $TMP/bg.pids ]] || return 0
-  xargs kill <"$TMP/bg.pids" 2>/dev/null || true
+  mapfile -t pids <"$TMP/bg.pids"
+  stop "${pids[@]}"
   rm -f "$TMP/bg.pids"
 }
 DESCRIBE=(defaults write com.apple.Accessibility AutomationEnabled -bool true)
@@ -822,7 +843,7 @@ from_outside spawn "$LEASED" "${DESCRIBE[@]}"
 expect_refused "argent's describe for an outside client while a child of the daemon holds a connection to it"
 kill_bg
 end_lease
-kill "$DAEMON"
+stop "$DAEMON"
 DAEMON=
 drop_fake_lease "$IPHONE_2"
 
@@ -944,7 +965,7 @@ drop_fake_lease "$OTHER_POOL"
 end_lease
 grep -q 'refused 18 calls on this sim from outside the lease' "$Q/lease.out" ||
   fail "the release report miscounted refusals: $(grep refused "$Q/lease.out")"
-kill "$DAEMON"
+stop "$DAEMON"
 DAEMON=
 [[ ! -s $FAKE/violations ]] || fail "a protected UDID was touched: $(cat "$FAKE/violations")"
 
