@@ -101,7 +101,11 @@ build saved.
 Frameworks and dylibs are signed first, then extensions (with what they contain),
 then the app: each with `rcodesign sign --shallow`, so a parent seals its children
 as signed. Apps and extensions get their profile as `embedded.mobileprovision`;
-frameworks get no entitlements. No time stamp is requested (as `codesign` does for
+frameworks get no entitlements. Resource bundles (`*.bundle` without code) are not
+signed, as in Xcode: the app seals their files. Mach-O code anywhere else than a
+bundle's executable or `Frameworks`, `PlugIns`, `Extensions`, `Watch` and `AppClips`
+gets a warning: rcodesign signs or seals it with the bundle around it, but the tool
+does not check it, and iOS may refuse to load code from there. No time stamp is requested (as `codesign` does for
 iOS apps), so signing works offline.
 
 Afterwards the tool reads every signature back from the Mach-O files and checks,

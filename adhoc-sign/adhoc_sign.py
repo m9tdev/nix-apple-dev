@@ -375,6 +375,39 @@ def discover(app):
     return out
 
 
+MACHO_MAGICS = {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"}
+
+
+def is_macho(path):
+    with open(path, "rb") as f:
+        head = f.read(8)
+    if head[:4] in MACHO_MAGICS:
+        return True
+    # universal binaries; a Java class file has the same magic but a large version number here
+    return head[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and 0 < int.from_bytes(head[4:8], "big") < 20
+
+
+def stray_code(app, bundles):
+    """Mach-O files in APP that are not one of BUNDLES' executables: code outside the folders
+    discover() reads (Frameworks, PlugIns, Extensions, Watch, AppClips). rcodesign signs it with
+    the bundle around it or seals it as a file, but this tool does not plan or check it."""
+    known = {os.path.realpath(b.executable) for b in bundles}
+    out = []
+    for p, dirs, files in os.walk(app):
+        dirs[:] = sorted(d for d in dirs if d != "_CodeSignature")
+        for name in sorted(files):
+            f = os.path.join(p, name)
+            if not os.path.islink(f) and os.path.realpath(f) not in known and is_macho(f):
+                out.append(os.path.relpath(f, app))
+    return out
+
+
+def warn_stray_code(app, bundles):
+    for rel in stray_code(app, bundles):
+        log(f"warning: {rel}: Mach-O code outside {', '.join(NESTED)}; it is signed or sealed with the "
+            f"bundle around it, but not checked here, and iOS may refuse to load it from there")
+
+
 # --- reading a signature back (Mach-O code signature, no other tools) ------------------------
 
 @dataclasses.dataclass
@@ -818,6 +851,7 @@ def sign(a):
 
     # Everything is checked against the input before anything is written.
     plan(app, identity, profiles, entitlements, no_entitlements, settings)
+    warn_stray_code(app, discover(app))
 
     # The outputs are made in a staging directory and moved in at the end. Earlier outputs of the
     # same names go first, so a failed run leaves none of them (no stale .ipa beside nothing).
@@ -994,6 +1028,7 @@ def manifest(a):
 def show(a):
     app = os.path.abspath(a.app.rstrip("/"))
     sigs = verify_app(app, rcodesign=a.rcodesign)
+    warn_stray_code(app, discover(app))
     for b in discover(app):
         sig = sigs[b.path]
         rel = os.path.relpath(b.path, app)
