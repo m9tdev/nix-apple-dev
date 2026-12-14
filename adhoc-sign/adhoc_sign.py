@@ -58,6 +58,9 @@ def log(msg):
     print(f"adhoc-sign: {msg}", file=sys.stderr)
 
 
+EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
 def utcnow():
     return datetime.datetime.now(datetime.timezone.utc)
 
@@ -556,12 +559,12 @@ def plan(app, identity, profiles, entitlements, no_entitlements, settings, now=N
 
 
 def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if r.returncode != 0:
         raise SignError(f"{' '.join(cmd[:2])} {cmd[-1]} failed:\n{r.stdout}{r.stderr}")
 
 
-def sign_bundles(steps, team, identity, rcodesign="rcodesign", workdir=None):
+def sign_bundles(steps, team, identity, rcodesign="rcodesign"):
     with identity.rcodesign_p12() as (p12, pw):
         for b, prof, ents in steps:
             cmd = [rcodesign, "sign", "--p12-file", p12, "--p12-password-file", pw, "--timestamp-url", "none"]
@@ -649,23 +652,22 @@ def sign(a):
     app = os.path.abspath(a.app.rstrip("/"))
     if not app.endswith(".app") or not os.path.isdir(app):
         raise SignError(f"{a.app}: not an .app directory")
-    if a.ipa_url:
-        manifest_plist("x", "1", "x", a.ipa_url, a.display_image_url, a.full_size_image_url)  # fail early
+    if a.ipa_url:  # a bad URL fails before signing
+        manifest_plist("", "", "", a.ipa_url, a.display_image_url, a.full_size_image_url)
     identity = load_p12(a.p12_file, a.p12_password_file)
     profiles = parse_map(a.profile, "--profile")
-    if a.profiles_dir:
+    if a.profiles_dir:  # the directory's profiles for the app's bundles; --profile wins
+        known = {b.bundle_id for b in discover(app) if b.needs_profile}
         for name in sorted(os.listdir(a.profiles_dir)):
-            if name.endswith(".mobileprovision"):
-                profiles.setdefault(name[:-len(".mobileprovision")], os.path.join(a.profiles_dir, name))
+            bid = name[:-len(".mobileprovision")]
+            if name.endswith(".mobileprovision") and bid in known:
+                profiles.setdefault(bid, os.path.join(a.profiles_dir, name))
     entitlements = parse_map(a.entitlements, "--entitlements")
     settings = dict(item.partition("=")[::2] for item in a.build_setting or [])
     log(f"certificate {serial_hex(identity.cert)} "
         f"({identity.cert.subject.rfc4514_string()}, until {identity.cert.not_valid_after_utc:%Y-%m-%d})")
 
     # Plan against the input (nothing written yet), then sign a copy.
-    if a.profiles_dir:
-        known = {b.bundle_id for b in discover(app) if b.needs_profile}
-        profiles = {k: v for k, v in profiles.items() if k in known or k in parse_map(a.profile, "--profile")}
     plan(app, identity, profiles, entitlements, set(a.no_entitlements or []), settings)
 
     out = os.path.abspath(a.output_dir)
@@ -743,7 +745,7 @@ def asc_get(path, env=None):
 
 def select_profile(candidates, bundle_id, cert_der=None, entitlements=None, now=None):
     """The best ad hoc profile for BUNDLE_ID among CANDIDATES: it names the certificate (if given),
-    allows ENTITLEMENTS (if given), then has the most devices, then expires last."""
+    allows ENTITLEMENTS (if given), then has the most devices, then expires last, then is the newest."""
     fit, rejected = [], []
     for p in candidates:
         try:
@@ -761,7 +763,8 @@ def select_profile(candidates, bundle_id, cert_der=None, entitlements=None, now=
     if not fit:
         why = "; ".join(f"'{n}': {r}" for n, r in rejected) or "none found"
         raise SignError(f"{bundle_id}: no ad hoc profile fits ({why})")
-    fit.sort(key=lambda p: (len(p.devices), p.expires), reverse=True)
+    fit.sort(key=lambda p: (len(p.devices), p.expires, aware(p.plist.get("CreationDate", EPOCH)), p.uuid),
+             reverse=True)
     return fit[0], rejected
 
 

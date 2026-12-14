@@ -336,6 +336,14 @@ class FetchSelection(unittest.TestCase):
         self.assertEqual(chosen.name, "better")
         self.assertEqual(sorted(n for n, _ in rejected), ["no push", "other cert"])
 
+    def test_tie_goes_to_the_newest(self):
+        old, new = make_profile("dev.example.app", name="old"), make_profile("dev.example.app", name="new")
+        old_p, new_p = s.Profile.from_bytes(old), s.Profile.from_bytes(new)
+        old_p.plist["CreationDate"] = NOW - datetime.timedelta(days=9)
+        old_p.plist["ExpirationDate"] = new_p.plist["ExpirationDate"]
+        for order in ([old_p, new_p], [new_p, old_p]):
+            self.assertEqual(s.select_profile(order, "dev.example.app")[0].name, "new")
+
     def test_none_fits(self):
         with self.assertRaisesRegex(s.SignError, "no ad hoc profile"):
             s.select_profile([profile("dev.example.app", certs=[OTHER_CERT])], "dev.example.app", der(SIGNER_CERT))
@@ -538,7 +546,8 @@ class Signing(unittest.TestCase):
 
     def test_rcodesign_verify(self):
         for rel in ("Example", "PlugIns/Ext.appex/Ext", "Frameworks/A.framework/A", "Frameworks/libloose.dylib"):
-            r = subprocess.run(["rcodesign", "verify", f"{self.out}/Example.app/{rel}"], capture_output=True, text=True)
+            r = subprocess.run(["rcodesign", "verify", f"{self.out}/Example.app/{rel}"], capture_output=True, text=True,
+                               check=False)
             self.assertEqual(r.returncode, 0, f"{rel}: {r.stdout}{r.stderr}")
 
     def test_print_signature_info_shows_entitlements(self):
