@@ -9,9 +9,11 @@ import io
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -85,7 +87,7 @@ def profile_entitlements(bundle_id, push=True, groups=("group.dev.example.app",)
 
 
 def make_profile(bundle_id=None, entitlements=None, certs=None, devices=("00008110-000A11112222801E",),
-                 days=300, name=None, get_task_allow=None, all_devices=False, team=TEAM):
+                 days=300, name=None, get_task_allow=None, all_devices=False, team=TEAM, platform="iOS"):
     """A provisioning profile as Apple sends it: a CMS SignedData around the XML plist."""
     entitlements = dict(entitlements if entitlements is not None else profile_entitlements(bundle_id))
     if get_task_allow is not None:
@@ -98,7 +100,7 @@ def make_profile(bundle_id=None, entitlements=None, certs=None, devices=("000081
         "Entitlements": entitlements,
         "ExpirationDate": NOW + datetime.timedelta(days=days),
         "Name": name or f"Test AdHoc {bundle_id}",
-        "Platform": ["iOS"],
+        "Platform": [platform],
         "TeamIdentifier": [team],
         "TeamName": "Test Team",
         "TimeToLive": 365,
@@ -198,6 +200,33 @@ class Merge(unittest.TestCase):
         self.assertEqual(got["com.apple.developer.associated-domains"], ["applinks:example.dev"])
 
 
+class Patterns(unittest.TestCase):
+    def test_star_matches_the_rest_after_its_prefix(self):
+        self.assertTrue(s.pattern_match(f"{TEAM}.*", f"{TEAM}.dev.example.app"))
+        self.assertFalse(s.pattern_match(f"{TEAM}.*", f"{TEAM}X.dev.example.app"))
+        self.assertFalse(s.pattern_match(f"{TEAM}.*", "ZZZZZ99999.dev.example.app"))
+        self.assertTrue(s.pattern_match("group.dev.example.app", "group.dev.example.app"))
+        self.assertFalse(s.pattern_match("group.dev.example.app", "group.dev.example.app2"))
+
+    def test_keychain_group_that_only_shares_the_team_prefix(self):
+        with self.assertRaisesRegex(s.SignError, f"{TEAM}X.app"):
+            s.merge_entitlements({"keychain-access-groups": [f"{TEAM}X.app"]}, profile("dev.example.app"),
+                                 "dev.example.app")
+
+    def test_wildcard_app_id_profile_for_another_team_prefix(self):
+        p = profile("*", entitlements={**profile_entitlements("dev.example.app"), "application-identifier": f"{TEAM}.*"})
+        p.plist["ApplicationIdentifierPrefix"] = [TEAM[:-1]]  # an app id that only shares a prefix
+        with self.assertRaises(s.SignError):
+            s.merge_entitlements({}, p, "dev.example.app")
+
+    def test_wildcard_subdomain_where_the_profile_allows_anything(self):
+        p = profile("dev.example.app", entitlements={**profile_entitlements("dev.example.app"),
+                                                     "com.apple.developer.associated-domains": "*"})
+        got = s.merge_entitlements({"com.apple.developer.associated-domains": ["applinks:*.example.dev"]}, p,
+                                   "dev.example.app")
+        self.assertEqual(got["com.apple.developer.associated-domains"], ["applinks:*.example.dev"])
+
+
 class Refused(unittest.TestCase):
     def refused(self, target, p=None, bundle_id="dev.example.app", match=None):
         with self.assertRaises(s.SignError) as cm:
@@ -259,6 +288,18 @@ class Profiles(unittest.TestCase):
         with self.assertRaisesRegex(s.SignError, "development"):
             self.check(profile("dev.example.app", get_task_allow=True))
 
+    def test_enterprise_profile_refused(self):
+        with self.assertRaisesRegex(s.SignError, "enterprise"):
+            self.check(profile("dev.example.app", all_devices=True))
+
+    def test_app_store_profile_refused(self):
+        with self.assertRaisesRegex(s.SignError, "app-store"):
+            self.check(profile("dev.example.app", devices=()))
+
+    def test_profile_for_another_platform_refused(self):
+        with self.assertRaisesRegex(s.SignError, "tvOS"):
+            self.check(profile("dev.example.app", platform="tvOS"))
+
     def test_expired_profile_refused(self):
         with self.assertRaisesRegex(s.SignError, "expired"):
             self.check(profile("dev.example.app", days=-1))
@@ -297,6 +338,27 @@ class P12(unittest.TestCase):
         write(f"{self.tmp}/k.pass", "pw")
         with self.assertRaisesRegex(s.SignError, "expired"):
             s.load_p12(f"{self.tmp}/k.p12", f"{self.tmp}/k.pass")
+
+    def test_rcodesign_copy_has_a_one_time_password(self):
+        ident = self.p12(False)
+        with ident.rcodesign_p12() as (path, pass_path):
+            once = read(pass_path)
+            self.assertNotIn(b"pw 1", once)
+            self.assertGreaterEqual(len(once), 32)
+            pkcs12.load_key_and_certificates(read(path), once)
+            with self.assertRaises(ValueError):
+                pkcs12.load_key_and_certificates(read(path), b"pw 1")
+        with ident.rcodesign_p12() as (_, pass_path2):
+            self.assertNotEqual(read(pass_path2), once)
+
+    def test_rcodesign_copy_goes_to_the_runtime_dir(self):
+        ident = self.p12(True)
+        runtime = os.path.join(self.tmp, "run")
+        os.mkdir(runtime, 0o700)
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}):
+            with ident.rcodesign_p12() as (path, _):
+                self.assertEqual(os.path.dirname(os.path.dirname(path)), runtime)
+        self.assertEqual(os.listdir(runtime), [])
 
     def test_rcodesign_copy_is_legacy_and_private(self):
         ident = self.p12(False)
@@ -376,6 +438,33 @@ class FetchSelection(unittest.TestCase):
                                                    "dev.example.app.mobileprovision"])
         self.assertEqual(read(f"{tmp}/dev.example.app.mobileprovision"), app)
         self.assertEqual([p.name for p in got.values()], ["app", "ext"])
+
+    def test_fetch_follows_next_links(self):
+        import base64
+        app = make_profile("dev.example.app", name="page two", devices=["a", "b"])
+        first = make_profile("dev.example.app", name="page one")
+
+        def prof(id_, raw):
+            return {"id": id_, "attributes": {"profileType": "IOS_APP_ADHOC", "profileState": "ACTIVE", "name": id_,
+                                              "profileContent": base64.b64encode(raw).decode()}}
+
+        pages = {
+            "/v1/bundleIds?filter[identifier]=dev.example.app&limit=200": {"data": [
+                {"id": "B1", "attributes": {"identifier": "dev.example.app"}}]},
+            "/v1/bundleIds/B1/profiles?limit=200": {"data": [prof("P1", first)], "links": {
+                "next": "https://api.appstoreconnect.apple.com/v1/bundleIds/B1/profiles?cursor=Mg&limit=200"}},
+            "/v1/bundleIds/B1/profiles?cursor=Mg&limit=200": {"data": [prof("P2", app)], "links": {}},
+        }
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        got = s.fetch_profiles(["dev.example.app"], tmp, der(SIGNER_CERT), get=lambda path: pages[path])
+        self.assertEqual(got["dev.example.app"].name, "page two")
+
+    def test_fetch_refuses_a_next_link_to_another_host(self):
+        pages = {"/v1/bundleIds?filter[identifier]=dev.example.app&limit=200": {
+            "data": [], "links": {"next": "https://evil.example/v1/x"}}}
+        with self.assertRaisesRegex(s.SignError, "evil.example"):
+            s.fetch_profiles(["dev.example.app"], tempfile.gettempdir(), get=lambda path: pages[path])
 
     def test_asc_client_only_sends_get(self):
         seen = []
@@ -531,7 +620,7 @@ class Signing(unittest.TestCase):
     def test_innermost_first(self):
         signed = [line.split()[-1] for line in read(f"{self.tmp}/rcodesign.log").decode().splitlines()
                   if line.startswith("sign ")]
-        rel = [os.path.relpath(p, f"{self.out}/Example.app") for p in signed]
+        rel = [p.split("/Example.app", 1)[1].lstrip("/") or "." for p in signed[:5]]
         self.assertEqual(rel, ["Frameworks/A.framework", "Frameworks/B.framework", "Frameworks/libloose.dylib",
                                "PlugIns/Ext.appex", "."])
 
@@ -592,7 +681,7 @@ class Signing(unittest.TestCase):
             s.main(self.args(out, *args, **kw))
         self.assertNotEqual(cm.exception.code, 0)
         self.assertIn(match, err.getvalue() + str(cm.exception.code))
-        self.assertFalse(os.path.exists(f"{out}/Example.ipa"), "nothing is written when refused")
+        self.assertFalse(os.path.exists(out), "a refusal writes nothing, not even the output directory")
 
     def test_missing_entitlements_for_a_bundle(self):
         self.refuses(match="dev.example.app.Ext",
@@ -621,11 +710,203 @@ class Signing(unittest.TestCase):
             "--entitlements", f"dev.example.app={self.tmp}/in/Bad.entitlements",
             "--entitlements", f"dev.example.app.Ext={self.tmp}/in/Ext.entitlements"])
 
+    def test_profiles_of_two_teams(self):
+        d = f"{self.tmp}/in/twoteams"
+        other_team = "ZZZZZ99999"
+        write(f"{d}/dev.example.app.mobileprovision", make_profile("dev.example.app"))
+        ents = {**profile_entitlements("dev.example.app.Ext"),
+                "application-identifier": f"{other_team}.dev.example.app.Ext",
+                "com.apple.developer.team-identifier": other_team}
+        write(f"{d}/dev.example.app.Ext.mobileprovision",
+              make_profile("dev.example.app.Ext", entitlements=ents, team=other_team))
+        self.refuses(match="different teams", profiles=["--profiles-dir", d])
+
+    def test_build_setting_without_a_value(self):
+        self.refuses("--build-setting", "APP_SLUG", match="NAME=VALUE")
+
+    def test_output_dir_is_the_apps_own_directory(self):
+        work = f"{self.tmp}/samedir"
+        app = make_app(work)
+        os.chmod(app, 0o755)
+        with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", new_callable=io.StringIO):
+            s.main(self.args(work, app=app))
+        self.assertIn("output", str(cm.exception.code))
+        self.assertTrue(os.path.isfile(f"{app}/Example"), "the input app is kept")
+        self.assertFalse(os.path.exists(f"{app}/_CodeSignature"))
+
+    def test_output_dir_inside_the_app(self):
+        with self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr", new_callable=io.StringIO):
+            s.main(self.args(f"{self.app}/out"))
+        self.assertIn("output", str(cm.exception.code))
+
+    def test_failed_signing_leaves_no_outputs(self):
+        out = f"{self.tmp}/failed"
+        shutil.copytree(self.out, out, symlinks=True)  # an earlier run's outputs
+        fail = f"{self.tmp}/bin/rcodesign-fails"
+        write(fail, "#!/bin/sh\necho broken >&2\nexit 1\n")
+        os.chmod(fail, 0o755)
+        args = self.args(out, "--ipa-url", "https://dl.example.dev/example-1.ipa")
+        args[args.index("--rcodesign") + 1] = fail
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", new_callable=io.StringIO):
+            s.main(args)
+        self.assertEqual(os.listdir(out), [], "no half-signed app, and no earlier .ipa or manifest beside it")
+
     def test_certificate_not_in_profile(self):
         d = f"{self.tmp}/in/othercert"
         write(f"{d}/dev.example.app.mobileprovision", make_profile("dev.example.app", certs=[OTHER_CERT]))
         write(f"{d}/dev.example.app.Ext.mobileprovision", make_profile("dev.example.app.Ext"))
         self.refuses(match="certificate", profiles=["--profiles-dir", d])
+
+
+@needs_tools
+class Verify(unittest.TestCase):
+    """verify_app's own checks, each against one changed detail of a good signature."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        app = make_app(cls.tmp)
+        write(f"{cls.tmp}/in/key.p12", p12_bytes(SIGNER_KEY, SIGNER_CERT, b"pw"))
+        write(f"{cls.tmp}/in/key.pass", "pw")
+        write(f"{cls.tmp}/in/profiles/dev.example.app.mobileprovision", make_profile("dev.example.app"))
+        write(f"{cls.tmp}/in/profiles/dev.example.app.Ext.mobileprovision", make_profile("dev.example.app.Ext"))
+        write(f"{cls.tmp}/in/App.entitlements", plistlib.dumps(APP_ENTITLEMENTS))
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            s.main(["sign", app, "--p12-file", f"{cls.tmp}/in/key.p12", "--p12-password-file", f"{cls.tmp}/in/key.pass",
+                    "--profiles-dir", f"{cls.tmp}/in/profiles",
+                    "--entitlements", f"dev.example.app={cls.tmp}/in/App.entitlements",
+                    "--no-entitlements", "dev.example.app.Ext", "--output-dir", f"{cls.tmp}/out"])
+        cls.app = f"{cls.tmp}/out/Example.app"
+        cls.ents = {s.os.path.abspath(cls.app): s.merge_entitlements(
+            APP_ENTITLEMENTS, s.Profile.load(f"{cls.tmp}/in/profiles/dev.example.app.mobileprovision"),
+            "dev.example.app")}
+        cls.real_read = s.read_signature
+
+    @classmethod
+    def tearDownClass(cls):
+        for p, dirs, _ in os.walk(cls.tmp):
+            for d in dirs:
+                os.chmod(os.path.join(p, d), 0o755)
+        shutil.rmtree(cls.tmp)
+
+    def verify(self, **kw):
+        args = dict(expected=self.ents, team=TEAM, cert_der=der(SIGNER_CERT), rcodesign="rcodesign")
+        args.update(kw)
+        return s.verify_app(self.app, **args)
+
+    def test_good(self):
+        self.verify()
+
+    def changed(self, match, rel="Example", **change):
+        def fake(path):
+            sig = self.real_read(path)
+            if path.endswith("/" + rel):
+                for k, v in change.items():
+                    setattr(sig, k, v(sig) if callable(v) else v)
+            return sig
+        with mock.patch.object(s, "read_signature", fake), self.assertRaisesRegex(s.SignError, match):
+            self.verify()
+
+    def test_entitlements_differ(self):
+        self.changed("entitlements", entitlements=lambda sig: {**sig.entitlements, "get-task-allow": True})
+
+    def test_no_der_entitlements(self):
+        self.changed("DER", der_blob=None)
+
+    def test_der_entitlements_differ(self):
+        self.changed("DER", der_blob=lambda sig: sig.der_blob.replace(b"production", b"developmen"))
+
+    def test_identifier(self):
+        self.changed("signed as", identifier="dev.example.other")
+
+    def test_team(self):
+        self.changed("team", rel="Frameworks/A.framework/A", team="ZZZZZ99999")
+
+    def test_cms_without_the_certificate(self):
+        self.changed("certificate", cms_certs=[])
+
+    def slot(self, n, rel="Example"):
+        return lambda sig: {**sig.special_slots, n: bytes(len(sig.special_slots[n]))}
+
+    def test_code_resources_seal(self):
+        self.changed("CodeResources", special_slots=self.slot(3))
+
+    def test_info_plist_seal(self):
+        self.changed("Info.plist", special_slots=self.slot(1))
+
+    def test_entitlements_seal(self):
+        self.changed("entitlements blob", special_slots=self.slot(5))
+
+    def test_der_entitlements_seal(self):
+        self.changed("DER entitlements blob", special_slots=self.slot(7))
+
+    def test_nested_code_not_sealed_by_its_parent(self):
+        real = s.code_resources
+
+        def fake(bundle):
+            raw, cr = real(bundle)
+            if bundle.endswith("Example.app"):
+                cr = {**cr, "files2": {k: v for k, v in cr["files2"].items() if not k.startswith("PlugIns/")}}
+            return raw, cr
+        with mock.patch.object(s, "code_resources", fake), self.assertRaisesRegex(s.SignError, "PlugIns/Ext.appex"):
+            self.verify()
+
+    def test_rcodesign_verify_catches_changed_code(self):
+        copy = f"{self.tmp}/changed/Example.app"
+        shutil.copytree(self.app, copy, symlinks=True)
+        data = bytearray(read(f"{copy}/Example"))
+        data[0x4000] ^= 0xFF  # code, outside the signature and the load commands
+        write(f"{copy}/Example", bytes(data))
+        with self.assertRaisesRegex(s.SignError, "rcodesign verify"):
+            s.verify_app(copy, rcodesign="rcodesign")
+
+
+@needs_tools
+class Interrupted(unittest.TestCase):
+    def test_sigterm_removes_the_key_copy(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        app = make_app(tmp)
+        write(f"{tmp}/in/key.p12", p12_bytes(SIGNER_KEY, SIGNER_CERT, b"real password"))
+        write(f"{tmp}/in/key.pass", "real password\n")
+        write(f"{tmp}/in/profiles/dev.example.app.mobileprovision", make_profile("dev.example.app"))
+        write(f"{tmp}/in/profiles/dev.example.app.Ext.mobileprovision", make_profile("dev.example.app.Ext"))
+        slow = f"{tmp}/bin/rcodesign"
+        write(slow, f"#!/bin/sh\ntouch {tmp}/started\nexec sleep 60\n")
+        os.chmod(slow, 0o755)
+        for d in ("tmpdir", "run"):
+            os.mkdir(f"{tmp}/{d}", 0o700)
+        code = (f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(s.__file__))!r}); import adhoc_sign; "
+                f"adhoc_sign.main(['sign', {app!r}, '--p12-file', {tmp + '/in/key.p12'!r}, "
+                f"'--p12-password-file', {tmp + '/in/key.pass'!r}, '--profiles-dir', {tmp + '/in/profiles'!r}, "
+                f"'--no-entitlements', 'dev.example.app', '--no-entitlements', 'dev.example.app.Ext', "
+                f"'--output-dir', {tmp + '/out'!r}, '--rcodesign', {slow!r}])")
+        env = {**os.environ, "TMPDIR": f"{tmp}/tmpdir", "XDG_RUNTIME_DIR": f"{tmp}/run"}
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if os.path.exists(f"{tmp}/started"):
+                os.remove(f"{tmp}/started")
+            p = subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.PIPE)
+            for _ in range(300):
+                if os.path.exists(f"{tmp}/started"):
+                    break
+                time.sleep(0.05)
+            else:
+                p.kill()
+                self.fail(f"rcodesign never started: {p.communicate()[1].decode()}")
+            copies = [f for d in ("tmpdir", "run") for f in os.listdir(f"{tmp}/{d}")]
+            self.assertTrue(copies, "the key copy exists while rcodesign runs")
+            for name in os.listdir(f"{tmp}/run/{copies[0]}"):
+                self.assertNotIn(b"real password", read(f"{tmp}/run/{copies[0]}/{name}"))
+            p.send_signal(sig)
+            _, err = p.communicate(timeout=30)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual([f for d in ("tmpdir", "run") for f in os.listdir(f"{tmp}/{d}")], [], sig)
+            self.assertFalse(os.path.exists(f"{tmp}/out/Example.ipa"))
+            r = subprocess.run(["pgrep", "-f", f"sleep 60"], capture_output=True, text=True, check=False)
+            # the rcodesign child is gone with its parent (a pgrep miss is fine; a hit must not be ours)
+            for pid in r.stdout.split():
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    self.assertNotIn(tmp.encode(), f.read())
 
 
 if __name__ == "__main__":
