@@ -514,6 +514,13 @@ SRC_LANG = {
     ".cxx": "c++", ".c++": "c++", ".s": "assembler-with-cpp", ".S": "assembler-with-cpp",
 }
 
+
+def is_macos_binary(path):
+    """A Mach-O file: thin arm64/x86_64 or universal."""
+    with open(path, "rb") as f:
+        return f.read(4) in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe")
+
+
 # ---------------------------------------------------------------- the build
 
 class Build:
@@ -752,9 +759,30 @@ class Build:
         for k in list(s.vals):
             env[k] = s.get(k)
         env["PATH"] = os.environ["PATH"]
+        if env.get("HERMES_CLI_PATH"):
+            env["HERMES_CLI_PATH"] = self.linux_hermesc(env["HERMES_CLI_PATH"])
         env["SCRIPT_INPUT_FILE_COUNT"] = "0"
         env["SCRIPT_OUTPUT_FILE_COUNT"] = "0"
         return env
+
+    def linux_hermesc(self, path):
+        """HERMES_CLI_PATH for a script phase. React Native 0.88's pods point it at the macOS
+        hermesc of the npm hermes-compiler package (hermesc/osx-bin/hermesc); the same package
+        has the Linux build of the same version in hermesc/linux64-bin. Other values are kept."""
+        if not os.path.isfile(path) or not is_macos_binary(path):
+            return path
+        bin_dir = os.path.dirname(path)
+        lin = os.path.join(os.path.dirname(bin_dir), "linux64-bin", os.path.basename(path))
+        if os.path.basename(bin_dir) == "osx-bin" and os.path.isfile(lin):
+            lin = os.path.normpath(lin)
+            if getattr(self, "_hermes_cli_logged", None) != lin:
+                log("  hermesc: HERMES_CLI_PATH -> the Linux build %s" % lin)
+                self._hermes_cli_logged = lin
+            return lin
+        if getattr(self, "_hermes_cli_logged", None) != path:
+            log("  warning: HERMES_CLI_PATH is a macOS binary with no Linux build next to it: %s" % path)
+            self._hermes_cli_logged = path
+        return path
 
     def linux_host_tools(self, s):
         """Pods ship some host tools as macOS binaries. Swap in the Linux build of the
@@ -771,9 +799,8 @@ class Build:
         orig = macos if swapped else hc
         if not os.path.isfile(orig):
             return
-        with open(orig, "rb") as f:
-            if f.read(4) not in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe"):
-                return
+        if not is_macos_binary(orig):
+            return
         with open(os.path.join(pods, "Manifest.lock")) as f:
             m = re.search(r"hermes-engine \(([^)]+)\)", f.read())
         npm = find_hermes_compiler(self.ws, s.get("REACT_NATIVE_PATH"))

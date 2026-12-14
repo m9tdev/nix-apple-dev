@@ -224,7 +224,11 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
 - Hermes: a pod's macOS `hermesc` is replaced by a link to the npm
   `hermes-compiler` Linux build of the same version (the macOS binary is kept
   as `hermesc.macos`). Every build checks the versions again and redoes the
-  link if it is missing or points elsewhere (a moved project).
+  link if it is missing or points elsewhere (a moved project). When
+  `HERMES_CLI_PATH` names the macOS `hermesc` of the npm `hermes-compiler`
+  package (`hermesc/osx-bin/hermesc`, as React Native 0.88's pods set it),
+  script phases get the same package's Linux build (`hermesc/linux64-bin/hermesc`)
+  instead; no file is changed for that.
 - Swift macro plugins that a pod names by path (`-load-plugin-executable`) and
   that are macOS binaries are replaced by the Linux build that the same npm
   package ships as an optional dependency (`expo-modules-macros` ->

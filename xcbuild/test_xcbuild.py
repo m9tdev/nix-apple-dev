@@ -1140,6 +1140,74 @@ class Hermesc(unittest.TestCase):
         self.assertSwapped()
 
 
+class HermesCliPath(unittest.TestCase):
+    """React Native 0.88's pods set HERMES_CLI_PATH to the macOS hermesc of the npm
+    hermes-compiler package; script phases get the Linux build from the same package."""
+
+    MACHO = b"\xcf\xfa\xed\xfe" + b"\0" * 60
+    FAT = b"\xca\xfe\xba\xbe\0\0\0\x02" + b"\0" * 56
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.npm = os.path.join(self.root, "node_modules/.bun/hermes-compiler@1.0/node_modules/hermes-compiler")
+        self.mac = os.path.join(self.npm, "hermesc/osx-bin/hermesc")
+        self.lin = os.path.join(self.npm, "hermesc/linux64-bin/hermesc")
+        self.pods = os.path.join(self.root, "src/Pods")
+        os.makedirs(self.pods)
+        os.makedirs(os.path.dirname(self.mac))
+        write(self.mac, self.MACHO)
+        os.makedirs(os.path.dirname(self.lin))
+        write(self.lin, '#!/bin/sh\necho "linux hermesc $*" >> "$SRCROOT/hermesc-runs"\n')
+        os.chmod(self.lin, 0o755)
+        # as the Pods xcconfig writes it: relative to PODS_ROOT, through ..
+        self.setting = "$(PODS_ROOT)/../../node_modules/.bun/hermes-compiler@1.0/node_modules/hermes-compiler/hermesc/osx-bin/hermesc"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def env(self, value):
+        b = make_build(self.root, {}, [])
+        s = x.Settings({})
+        s.layer_dict({"PODS_ROOT": self.pods, "HERMES_CLI_PATH": value})
+        with mock.patch.object(x, "log") as log:
+            env = b.script_env(None, s)
+        return env, log
+
+    def test_macos_hermesc_maps_to_the_linux_build(self):
+        env, _ = self.env(self.setting)
+        self.assertEqual(os.path.realpath(env["HERMES_CLI_PATH"]), os.path.realpath(self.lin))
+
+    def test_universal_macos_hermesc(self):
+        write(self.mac, self.FAT)
+        env, _ = self.env(self.setting)
+        self.assertEqual(os.path.realpath(env["HERMES_CLI_PATH"]), os.path.realpath(self.lin))
+
+    def test_a_linux_hermesc_is_left_alone(self):
+        env, log = self.env(self.lin)
+        self.assertEqual(env["HERMES_CLI_PATH"], self.lin)
+        log.assert_not_called()
+
+    def test_another_macos_binary_is_left_alone_with_a_warning(self):
+        os.remove(self.lin)
+        env, log = self.env(self.setting)
+        self.assertEqual(os.path.realpath(env["HERMES_CLI_PATH"]), os.path.realpath(self.mac))
+        self.assertIn("HERMES_CLI_PATH", " ".join(str(c) for c in log.call_args_list))
+
+    def test_a_missing_file_is_left_alone(self):
+        env, log = self.env("/nonexistent/hermesc/osx-bin/hermesc")
+        self.assertEqual(env["HERMES_CLI_PATH"], "/nonexistent/hermesc/osx-bin/hermesc")
+        log.assert_not_called()
+
+    def test_script_phase_runs_the_linux_hermesc(self):
+        phases = [{"isa": "PBXShellScriptBuildPhase", "name": "Bundle", "shell": "/bin/sh",
+                   "script": '"$HERMES_CLI_PATH" -emit-binary\n'}]
+        b = make_build(self.root, {"PODS_ROOT": self.pods, "HERMES_CLI_PATH": self.setting}, [], phases)
+        with mock.patch.object(x, "log"):
+            b.build_target("Lib")
+        self.assertEqual(read(os.path.join(self.root, "src/hermesc-runs")), b"linux hermesc -emit-binary\n")
+
+
 def make_build(root, settings, sources, phases=(), clean=False, platform="iphoneos"):
     """A Build of one static library target, Lib, in root (src/, build/), as main() makes
     one from a workspace, without the project reader or the iOS SDK."""
