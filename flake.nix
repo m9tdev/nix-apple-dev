@@ -113,6 +113,7 @@
                   };
                 });
             xcbuild = pkgs.callPackage ./pkgs/xcbuild.nix { };
+            adhoc-sign = pkgs.callPackage ./pkgs/adhoc-sign.nix { };
             apple-dev = pkgs.callPackage ./pkgs/fhs.nix {
               inherit mkFHSEnv;
               flakeSrc = self.outPath;
@@ -124,6 +125,7 @@
                 ipsw
                 pkgs.rcodesign
                 xcbuild
+                adhoc-sign
               ];
             };
           in
@@ -136,6 +138,7 @@
               apple-dev
               ios-sdk
               xcbuild
+              adhoc-sign
               ;
             inherit (tools) xtool open-apple-macros actool;
             usbmuxd = pkgs.callPackage ./pkgs/usbmuxd-service.nix { };
@@ -178,6 +181,11 @@
               type = "app";
               program = "${p.usbmuxd}/bin/apple-dev-usbmuxd";
               meta.description = "Start usbmuxd for an iPhone on USB (as root, until the next reboot)";
+            };
+            adhoc-sign = {
+              type = "app";
+              program = "${p.adhoc-sign}/bin/apple-dev-adhoc-sign";
+              meta.description = "Sign an iOS app for ad hoc distribution: .ipa and install manifest";
             };
           }
       );
@@ -296,7 +304,26 @@
               apple-dev
               usbmuxd
               xcbuild
+              adhoc-sign
               ;
+            # Entitlements merge, profile checks, nested signing with rcodesign on Mach-O
+            # files linked here (clang and ld64.lld, no SDK), the .ipa and the manifest.
+            adhoc-sign-tests =
+              pkgs.runCommand "adhoc-sign-tests"
+                {
+                  nativeBuildInputs = [
+                    pkgs.rcodesign
+                    pkgs.llvmPackages.clang-unwrapped
+                    pkgs.lld
+                    pkgs.bash
+                  ];
+                  ADHOC_SIGN_REQUIRE_TOOLS = "1";
+                }
+                ''
+                  ${p.adhoc-sign.python}/bin/python3 ${./adhoc-sign}/test_adhoc_sign.py -v
+                  ${p.adhoc-sign}/bin/apple-dev-adhoc-sign --help | grep -q fetch-profiles
+                  touch $out
+                '';
             # the xcodeproj gem loads, the settings resolver and header maps work, and
             # incremental builds redo what changed (with the toolchain's clang and llvm-ar)
             xcbuild-runs = pkgs.runCommand "xcbuild-runs" { } ''

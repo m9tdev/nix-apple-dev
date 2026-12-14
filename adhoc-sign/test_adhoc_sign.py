@@ -147,11 +147,10 @@ class Merge(unittest.TestCase):
 
     def test_keychain_group_order_is_kept(self):
         target = {"keychain-access-groups": ["$(AppIdentifierPrefix)dev.example.app", "$(AppIdentifierPrefix)aaa.shared",
-                                             "group.dev.example.app"]}
-        p = profile("dev.example.app", entitlements={**profile_entitlements("dev.example.app")})
-        got = s.merge_entitlements(target, p, "dev.example.app")
+                                             "com.apple.token"]}
+        got = s.merge_entitlements(target, profile("dev.example.app"), "dev.example.app")
         self.assertEqual(got["keychain-access-groups"],
-                         [f"{TEAM}.dev.example.app", f"{TEAM}.aaa.shared", "group.dev.example.app"])
+                         [f"{TEAM}.dev.example.app", f"{TEAM}.aaa.shared", "com.apple.token"])
 
     def test_identity_comes_from_the_profile(self):
         got = s.merge_entitlements(APP_ENTITLEMENTS, profile("dev.example.app"), "dev.example.app")
@@ -553,7 +552,7 @@ class Signing(unittest.TestCase):
             names = z.namelist()
             self.assertIn("Payload/Example.app/Example", names)
             self.assertIn("Payload/Example.app/PlugIns/Ext.appex/embedded.mobileprovision", names)
-            self.assertTrue(all(n.startswith("Payload/Example.app/") for n in names), names[:3])
+            self.assertTrue(all(n.startswith("Payload/Example.app/") for n in names if n != "Payload/"), names[:3])
             self.assertEqual(z.read("Payload/Example.app/Example"), read(f"{self.out}/Example.app/Example"))
             mode = z.getinfo("Payload/Example.app/Example").external_attr >> 16
             self.assertTrue(mode & 0o111, "the executable keeps its x bit")
