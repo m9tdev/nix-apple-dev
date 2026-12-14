@@ -10,6 +10,7 @@ import os
 import plistlib
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -372,6 +373,23 @@ class P12(unittest.TestCase):
 
 
 class Ipa(unittest.TestCase):
+    def test_folder_entries_are_directories_anyone_can_open(self):
+        # unzip on Linux applies these modes: a folder without x bits can't be opened
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        write(f"{tmp}/X.app/Info.plist", b"x")
+        write(f"{tmp}/X.app/Sub.bundle/a.txt", b"a")
+        s.write_ipa(f"{tmp}/X.app", f"{tmp}/X.ipa")
+        with zipfile.ZipFile(f"{tmp}/X.ipa") as z:
+            dirs = [zi for zi in z.infolist() if zi.filename.endswith("/")]
+        self.assertEqual([zi.filename for zi in dirs], ["Payload/", "Payload/X.app/", "Payload/X.app/Sub.bundle/"])
+        for zi in dirs:
+            mode = zi.external_attr >> 16
+            self.assertTrue(stat.S_ISDIR(mode), zi.filename)
+            self.assertEqual(stat.S_IMODE(mode), 0o755, zi.filename)
+            self.assertTrue(zi.external_attr & 0x10, f"{zi.filename}: MS-DOS directory bit")
+            self.assertEqual(zi.create_system, 3, f"{zi.filename}: Unix attributes")
+
     def test_no_part_file_left_on_error(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
