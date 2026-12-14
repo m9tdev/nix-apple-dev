@@ -575,7 +575,10 @@ class Signing(unittest.TestCase):
         os.chmod(f"{bindir}/rcodesign", 0o755)
         cls.rcodesign = f"{bindir}/rcodesign"
         cls.out = f"{cls.tmp}/out"
-        cls.result = s.main(cls.args(cls.out, "--ipa-url", "https://dl.example.dev/example-1.ipa"))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            cls.result = s.main(cls.args(cls.out, "--ipa-url", "https://dl.example.dev/example-1.ipa"))
+        cls.stderr = err.getvalue()
+        cls.calls = read(f"{cls.tmp}/rcodesign.log").decode().splitlines()  # this run's calls only
 
     @classmethod
     def tearDownClass(cls):
@@ -629,11 +632,35 @@ class Signing(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{a}/Frameworks/A.framework/embedded.mobileprovision"))
 
     def test_innermost_first(self):
-        signed = [line.split()[-1] for line in read(f"{self.tmp}/rcodesign.log").decode().splitlines()
-                  if line.startswith("sign ")]
-        rel = [p.split("/Example.app", 1)[1].lstrip("/") or "." for p in signed[:5]]
+        signed = [line.split()[-1] for line in self.calls if line.startswith("sign ")]
+        rel = [p.split("/Example.app", 1)[1].lstrip("/") or "." for p in signed]
         self.assertEqual(rel, ["Frameworks/A.framework", "Frameworks/B.framework", "Frameworks/libloose.dylib",
                                "PlugIns/Ext.appex", "."])
+
+    def test_resource_bundles_are_not_signed(self):
+        # Like Xcode, only code is signed: a resource bundle stays sealed as files by the app.
+        self.assertFalse(os.path.exists(f"{self.out}/Example.app/Res.bundle/_CodeSignature"))
+
+    def test_rcodesign_verifies_every_executable_once(self):
+        verified = sorted(line.split()[-1].split("/Example.app/", 1)[1] for line in self.calls
+                          if line.startswith("verify "))
+        self.assertEqual(verified, ["Example", "Frameworks/A.framework/A", "Frameworks/B.framework/B",
+                                    "Frameworks/libloose.dylib", "PlugIns/Ext.appex/Ext"])
+
+    def test_no_warning_for_a_regular_app(self):
+        self.assertNotIn("warning", self.stderr)
+
+    def test_warns_about_code_outside_the_code_folders(self):
+        work = f"{self.tmp}/stray"
+        app = make_app(work)
+        os.chmod(app, 0o755)
+        write(f"{app}/Helpers/libextra.dylib", build_macho()["dylib"])
+        write(f"{app}/Res.bundle/notes.txt", "not code")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            s.main(self.args(f"{work}/out", app=app))
+        warnings = [line for line in err.getvalue().splitlines() if "warning" in line]
+        self.assertEqual(len(warnings), 1, err.getvalue())
+        self.assertIn("Helpers/libextra.dylib", warnings[0])
 
     def test_parent_seals_the_signed_children(self):
         # The app's CodeResources holds the hashes of the extension and frameworks as signed:
