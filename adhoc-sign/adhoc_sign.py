@@ -749,17 +749,17 @@ def write_ipa(app, ipa):
     base = os.path.dirname(app)
     try:
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-            def add_dir(rel):
-                zi = zipfile.ZipInfo(f"Payload/{rel}/", ZIP_TIME)
+            def add_dir(name):
+                zi = zipfile.ZipInfo(name, ZIP_TIME)
                 zi.create_system = 3
                 zi.external_attr = (stat.S_IFDIR | 0o755) << 16 | 0x10
                 z.writestr(zi, b"")
 
-            z.writestr(zipfile.ZipInfo("Payload/", ZIP_TIME), b"")
+            add_dir("Payload/")
             for p, dirs, files in os.walk(app):
                 dirs.sort()
                 rel_dir = os.path.relpath(p, base)
-                add_dir(rel_dir)
+                add_dir(f"Payload/{rel_dir}/")
                 for name in sorted(files) + sorted(d for d in dirs if os.path.islink(os.path.join(p, d))):
                     fp = os.path.join(p, name)
                     zi = zipfile.ZipInfo(f"Payload/{rel_dir}/{name}", ZIP_TIME)
