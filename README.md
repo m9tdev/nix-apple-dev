@@ -20,6 +20,7 @@ without exposing the upstream fleet-management CLI. See
 | xtool, OpenAppleMacrosServer, actool | built by Nix from source with nixpkgs' Swift (ordinary Nix binaries); SwiftPM dependencies pinned in `pkgs/locks/` |
 | pymobiledevice3 11.27, cryptography | built by Nix from `python/uv.lock` (uv2nix) |
 | rcodesign | nixpkgs |
+| `apple-dev-adhoc-sign` | this repository (`adhoc-sign/`), Python with `cryptography`, and rcodesign |
 | ipsw 3.1.736 | built from source (newer than nixpkgs, whose version cannot sign in to Apple any more) |
 | xtool's Linux linker toolset | release tarball, pinned by hash (xtool would download it) |
 | upstream scripts | pinned revision, patched to call the tools above from `PATH` (`patches/`) |
@@ -133,6 +134,13 @@ pymobiledevice3 developer dvt launch com.example.hello
 
 With a free Apple ID: run `xtool auth`, then `xtool dev run` in the project directory.
 
+For ad hoc distribution (an `.ipa` for the team's registered devices, installed from
+a web page or with a cable), sign with the iOS Distribution certificate and ad hoc
+profiles: `apple-dev-adhoc-sign sign APP.app --p12-file ... --profiles-dir ...
+--entitlements BUNDLE_ID=FILE ...` signs each app and extension with its own
+target's entitlements and writes the `.ipa` and an install manifest. See
+[Ad hoc signing](docs/adhoc-sign.md).
+
 ## React Native, Expo and One apps (CocoaPods)
 
 SwiftPM can't build React Native's native modules: many mix Swift with
@@ -203,7 +211,7 @@ sign-dev.sh $app app.ipa && pymobiledevice3 apps install app.ipa
   `xcodebuild -version`, the `XCODE_VERSION_*` build settings and `DTXcode`
   report the Xcode that the SDK in use was built from (its `version.plist`);
   `plutil` comes with the Swift toolchain. Signing happens afterwards with
-  `sign-dev.sh`. `xcrun --sdk X clang` gives clang that SDK's target, sysroot
+  `sign-dev.sh` (development) or `apple-dev-adhoc-sign` (ad hoc). `xcrun --sdk X clang` gives clang that SDK's target, sysroot
   and linker, as Xcode's clang has by default; without `--sdk` the SDK is
   `$SDKROOT` (in a script phase, the build's), else `iphoneos`.
 - `xcodebuild build -scheme P -sdk iphoneos|iphonesimulator`, run in a Swift
