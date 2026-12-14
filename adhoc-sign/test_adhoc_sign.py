@@ -818,14 +818,24 @@ class Verify(unittest.TestCase):
         with mock.patch.object(s, "read_signature", fake), self.assertRaisesRegex(s.SignError, match):
             self.verify()
 
-    def test_entitlements_differ(self):
-        self.changed("entitlements", entitlements=lambda sig: {**sig.entitlements, "get-task-allow": True})
+    def test_entitlements_differ_from_the_plan(self):
+        planned = {k: {**v, "get-task-allow": True} for k, v in self.ents.items()}
+        with self.assertRaisesRegex(s.SignError, "signed entitlements"):
+            self.verify(expected=planned)
+
+    def test_xml_entitlements_differ_from_der(self):
+        self.changed("DER entitlements differ", entitlements=lambda sig: {**sig.entitlements, "get-task-allow": True})
 
     def test_no_der_entitlements(self):
         self.changed("DER", der_blob=None)
 
     def test_der_entitlements_differ(self):
-        self.changed("DER", der_blob=lambda sig: sig.der_blob.replace(b"production", b"developmen"))
+        # a DER blob that its slot seals, but that says something else than the XML entitlements
+        def der(sig):
+            return sig.der_blob.replace(b"production", b"developmen")
+
+        self.changed("DER entitlements differ", der_blob=der, special_slots=lambda sig: {
+            **sig.special_slots, 7: hashlib.new(sig.hash_name, der(sig)).digest()[:sig.hash_size]})
 
     def test_identifier(self):
         self.changed("signed as", identifier="dev.example.other")
@@ -834,7 +844,7 @@ class Verify(unittest.TestCase):
         self.changed("team", rel="Frameworks/A.framework/A", team="ZZZZZ99999")
 
     def test_cms_without_the_certificate(self):
-        self.changed("certificate", cms_certs=[])
+        self.changed("signing certificate is not in", cms_certs=[der(OTHER_CERT)])
 
     def slot(self, n, rel="Example"):
         return lambda sig: {**sig.special_slots, n: bytes(len(sig.special_slots[n]))}
