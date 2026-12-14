@@ -25,6 +25,12 @@ apple-dev-adhoc-sign --help
 Keep the `.p12` and its password in files only you can read (mode 600), outside any
 repository and outside the Nix store (everything there is world-readable).
 
+`rcodesign` reads the key from a file, so the tool gives it a copy of the `.p12`,
+encrypted with a new random one-time password (your password is never written
+anywhere), in a private directory in `$XDG_RUNTIME_DIR` (a tmpfs on systemd hosts;
+`$TMPDIR` without one). The copy is removed when the run ends, also when it is
+stopped with SIGTERM or SIGHUP (SIGKILL can't be caught).
+
 ## Sign
 
 ```sh
@@ -48,11 +54,16 @@ apple-dev-adhoc-sign sign ios/build/xcbuild/Build/Products/Release-iphoneos/MyAp
 - The output directory gets `MyApp.app` (signed), the `.ipa` (default name: the
   app's) and, with `--ipa-url`, `manifest.plist` (`--manifest-name` to rename;
   `--title`, default the app's display name; optional `--display-image-url` and
-  `--full-size-image-url`). The input `.app` is not changed.
+  `--full-size-image-url`). The input `.app` is not changed. The output directory
+  may not be the directory the input `.app` is in, nor inside it.
 - `--json` prints a summary on stdout: the paths, bundle id, version and build, team,
   certificate serial, and each bundle's profile and signed entitlements.
 
-Everything is checked before anything is written; a refused signing leaves no `.ipa`.
+Everything is checked before anything is written: a refused signing does not even
+create the output directory. The outputs are made in a staging directory inside the
+output directory and moved to their names at the end. Earlier files of those names
+are removed first, so a run that fails while signing leaves none of its outputs: no
+half-signed app, and no `.ipa` or manifest from an earlier run.
 
 Install the `.ipa` with a cable (`pymobiledevice3 apps install dist/myapp-1.2.3.ipa`),
 or serve the `.ipa` and `manifest.plist` over https and open
@@ -74,8 +85,9 @@ from its profile, as Xcode does:
 
 The profile allows a value when it lists it, or a pattern that matches it (`TEAMID.*`
 matches `TEAMID.com.example.app`), or `*`. A key the profile lacks, a value outside
-it, or a wildcard in the target is refused: the device would reject the app at
-install.
+it, or a wildcard in the target is refused (the device would reject the app at
+install), unless the profile allows any value (`*`, as for associated domains,
+where `applinks:*.example.com` is fine).
 
 Keychain access groups are the target's list in the target's order. A profile
 usually grants `TEAMID.*` and `com.apple.token`. Signing that list as is (as
@@ -92,11 +104,20 @@ as signed. Apps and extensions get their profile as `embedded.mobileprovision`;
 frameworks get no entitlements. No time stamp is requested (as `codesign` does for
 iOS apps), so signing works offline.
 
-Afterwards the tool reads every signature back from the Mach-O files and checks
-that each file a bundle's `CodeResources` lists still has its sealed hash (a
-child signed after its parent fails here), that each executable seals its
-`CodeResources`, that the entitlements are the planned ones with the DER form that
-iOS 15 and later need, and that apps and extensions are signed with their bundle id.
+Afterwards the tool reads every signature back from the Mach-O files and checks,
+for the app, each extension, framework and dylib:
+
+- each file a bundle's `CodeResources` lists still has its sealed hash (a child
+  signed after its parent fails here), and the parent lists each nested executable
+  and `CodeResources`;
+- the code directory seals the bundle's `Info.plist`, `CodeResources` and both
+  entitlements blobs;
+- the XML entitlements are the planned ones, and the DER form (which iOS 15 and
+  later need) says the same;
+- apps and extensions are signed as their bundle id; everything is signed for the
+  profiles' team, with the certificate in each CMS signature;
+- `rcodesign verify` passes for each executable (code page hashes and the CMS
+  signature).
 
 `apple-dev-adhoc-sign show APP.app` runs the same checks on any signed app and
 prints each bundle's profile and entitlements. `rcodesign print-signature-info` shows
@@ -113,9 +134,9 @@ apple-dev-adhoc-sign fetch-profiles \
   --out profiles/
 ```
 
-It only reads (GET requests): it never creates, changes or deletes certificates,
-profiles or devices. For each bundle id it takes the active `IOS_APP_ADHOC`
-profiles and keeps those that name the certificate (with `--p12-file`, or
+It only reads (GET requests, following the API's next-page links): it never
+creates, changes or deletes certificates, profiles or devices. For each bundle id
+it takes the active `IOS_APP_ADHOC` iOS profiles and keeps those that name the certificate (with `--p12-file`, or
 `--certificate-file` for the certificate alone) and allow the given entitlements;
 of those, the one with the most devices, then the latest expiry, then the newest.
 It prints why it skipped the others. A device added to the team needs new
@@ -139,7 +160,8 @@ dylib and an extension, linked in the build sandbox with `clang` and `ld64.lld`
 
 ## Limits
 
-- Ad hoc profiles only: development, App Store and enterprise profiles are refused.
+- Ad hoc iOS profiles only: development, App Store, enterprise and other platforms'
+  profiles are refused.
 - The profile's own signature (Apple's) is not checked here; the device checks it.
 - The checks read the first architecture of a universal binary; iOS device builds
   are arm64 only.

@@ -14,9 +14,9 @@ Each app and extension is signed with its own target's entitlements (the .entitl
 Xcode would use, `$(AppIdentifierPrefix)` and other build settings expanded), plus the identity
 from its provisioning profile: application-identifier, team identifier, get-task-allow (false),
 and aps-environment (production) when the target asks for push. An entitlement the profile does
-not allow is refused, as is a wildcard. Keychain access groups are the target's list, in its
-order: the first one is where the app's keychain items go, so the profile's `TEAM.*` is never
-signed as is.
+not allow is refused, as is a wildcard where the profile does not allow any value. Keychain
+access groups are the target's list, in its order: the first one is where the app's keychain
+items go, so the profile's `TEAM.*` is never signed as is.
 
 Signs innermost first (frameworks and dylibs, then extensions, then the app), embeds each
 bundle's profile as embedded.mobileprovision, checks the result, and writes the signed .app,
@@ -32,7 +32,9 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -47,7 +49,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.hazmat.primitives.serialization import pkcs7, pkcs12
 
 
 class SignError(Exception):
@@ -133,11 +135,14 @@ def cert_serials(ders):
 def check_profile(profile, cert_der, bundle_id, now=None):
     """Refuse a profile that can't sign BUNDLE_ID for ad hoc distribution with this certificate."""
     where = profile.path or profile.name
+    platforms = profile.plist.get("Platform", ["iOS"])
+    if "iOS" not in platforms:
+        raise SignError(f"{where}: a profile for {', '.join(platforms)}, not iOS")
     if profile.kind != "ad-hoc":
         raise SignError(f"{where}: a {profile.kind} profile, not an ad hoc one")
     if profile.expires <= (now or utcnow()):
         raise SignError(f"{where}: expired on {profile.expires:%Y-%m-%d}")
-    if cert_der not in profile.certificates:
+    if cert_der is not None and cert_der not in profile.certificates:
         serial = serial_hex(x509.load_der_x509_certificate(cert_der))
         raise SignError(f"{where}: the signing certificate {serial} is not in this profile "
                         f"(it names {', '.join(cert_serials(profile.certificates)) or 'none'})")
@@ -230,10 +235,10 @@ def merge_entitlements(target, profile, bundle_id, settings=None):
             continue
         if key == "get-task-allow":
             continue  # the profile decides (false for ad hoc), as Xcode's export does
-        if has_wildcard(value):
-            raise SignError(f"{bundle_id}: {key} has a wildcard ({value}); sign the explicit values")
         if key not in granted:
             raise SignError(f"{bundle_id}: the profile {profile.describe()} does not allow {key}")
+        if granted[key] != "*" and has_wildcard(value):
+            raise SignError(f"{bundle_id}: {key} has a wildcard ({value}); sign the explicit values")
         if key == "aps-environment":
             out[key] = granted[key]  # production for ad hoc; the project says development
             continue
@@ -259,23 +264,32 @@ class Identity:
 
     @contextlib.contextmanager
     def rcodesign_p12(self):
-        """A copy of the .p12 that rcodesign can read (3DES; it can't read AES), in a private
-        temporary directory with the same password, removed afterwards."""
-        d = tempfile.mkdtemp(prefix="adhoc-sign-")
+        """A copy of the .p12 that rcodesign can read (3DES; it can't read AES), encrypted with a
+        one-time password (the real one never goes to disk), in a private temporary directory
+        (in $XDG_RUNTIME_DIR, a tmpfs, when there is one), removed afterwards."""
+        d = tempfile.mkdtemp(prefix="adhoc-sign-", dir=runtime_dir())
         try:
             os.chmod(d, 0o700)
+            once = secrets.token_urlsafe(32).encode()
             enc = (serialization.PrivateFormat.PKCS12.encryption_builder().kdf_rounds(2048)
                    .key_cert_algorithm(pkcs12.PBES.PBESv1SHA1And3KeyTripleDESCBC).hmac_hash(hashes.SHA1())
-                   .build(self.password or b"adhoc-sign"))
+                   .build(once))
             data = pkcs12.serialize_key_and_certificates(b"adhoc-sign", self.key, self.cert, self.chain or None, enc)
             p12, pw = os.path.join(d, "key.p12"), os.path.join(d, "password")
-            for path, content in ((p12, data), (pw, self.password or b"adhoc-sign")):
+            for path, content in ((p12, data), (pw, once)):
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as f:
                     f.write(content)
             yield p12, pw
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+def runtime_dir():
+    d = os.environ.get("XDG_RUNTIME_DIR")
+    if d and os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
+        return d
+    return None
 
 
 def load_p12(path, password_file=None, now=None):
@@ -368,11 +382,20 @@ class Signature:
     identifier: str
     team: str
     entitlements: dict  # None without an entitlements blob
-    der_entitlements: bool
-    cms: bool
+    ent_blob: bytes  # the blobs as sealed, with their 8-byte headers; None if absent
+    der_blob: bytes
+    cms_certs: list  # DER certificates in the CMS signature
     special_slots: dict  # slot number -> digest
     hash_name: str = "sha256"
     hash_size: int = 32
+
+    @property
+    def der_entitlements(self):
+        return self.der_blob is not None
+
+    @property
+    def cms(self):
+        return bool(self.cms_certs)
 
 
 HASH_TYPES = {1: "sha1", 2: "sha256", 3: "sha256", 4: "sha384"}  # 3: sha256 truncated to 20 bytes
@@ -423,11 +446,14 @@ def read_signature(path):
         slot, boff = struct.unpack(">II", sig[12 + i * 8: 20 + i * 8])
         bmagic, blen = struct.unpack(">II", sig[boff:boff + 8])
         blobs[slot] = (bmagic, sig[boff:boff + blen])
-    ents = None
-    if 5 in blobs and blobs[5][0] == CSMAGIC_EMBEDDED_ENTITLEMENTS:
-        ents = plistlib.loads(blobs[5][1][8:])
-    cd = blobs.get(0, (0, b""))[1]
-    if not cd or blobs[0][0] != CSMAGIC_CODEDIRECTORY:
+
+    def blob(slot, want):
+        return blobs[slot][1] if slot in blobs and blobs[slot][0] == want else None
+
+    ent_blob = blob(5, CSMAGIC_EMBEDDED_ENTITLEMENTS)
+    ents = plistlib.loads(ent_blob[8:]) if ent_blob else None
+    cd = blob(0, CSMAGIC_CODEDIRECTORY)
+    if not cd:
         raise SignError(f"{path}: no code directory")
     version, _, hash_off, ident_off, n_special = struct.unpack(">IIIII", cd[8:28])
     hash_size = cd[36]
@@ -441,8 +467,60 @@ def read_signature(path):
     if not hash_name:
         raise SignError(f"{path}: unknown code directory hash type {cd[37]}")
     special = {n: cd[hash_off - n * hash_size: hash_off - (n - 1) * hash_size] for n in range(1, n_special + 1)}
-    cms = 0x10000 in blobs and len(blobs[0x10000][1]) > 8
-    return Signature(ident, team, ents, 7 in blobs, cms, special, hash_name, hash_size)
+    cms_certs = []
+    cms = blob(0x10000, CSMAGIC_BLOBWRAPPER)
+    if cms and len(cms) > 8:
+        try:
+            cms_certs = [c.public_bytes(serialization.Encoding.DER)
+                         for c in pkcs7.load_der_pkcs7_certificates(cms[8:])]
+        except ValueError as e:
+            raise SignError(f"{path}: unreadable CMS signature ({e})") from None
+    return Signature(ident, team, ents, ent_blob, blob(7, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS), cms_certs, special,
+                     hash_name, hash_size)
+
+
+def _der_items(data):
+    out, i = [], 0
+    while i < len(data):
+        tag, length = data[i], data[i + 1]
+        i += 2
+        if length & 0x80:
+            n = length & 0x7F
+            length = int.from_bytes(data[i:i + n], "big")
+            i += n
+        out.append((tag, data[i:i + length]))
+        i += length
+    return out
+
+
+def _der_value(tag, body):
+    if tag == 0x0C:  # UTF8String
+        return body.decode()
+    if tag == 0x01:  # BOOLEAN
+        return body != b"\0"
+    if tag == 0x02:  # INTEGER
+        return int.from_bytes(body, "big", signed=True)
+    if tag == 0x30:  # SEQUENCE: an array
+        return [_der_value(*item) for item in _der_items(body)]
+    if tag == 0xB0:  # [16] SET of (key, value) SEQUENCEs: a dictionary
+        out = {}
+        for _, pair in _der_items(body):
+            (_, key), value = _der_items(pair)
+            out[key.decode()] = _der_value(*value)
+        return out
+    raise ValueError(f"tag {tag:#x}")
+
+
+def der_entitlements(blob):
+    """The entitlements of a DER entitlements blob (header, then [APPLICATION 16] { 1, dict })."""
+    try:
+        (tag, body), = _der_items(blob[8:])
+        version, value = _der_items(body)
+        if tag != 0x70 or _der_value(*version) != 1:
+            raise ValueError("not version 1")
+        return _der_value(*value)
+    except (ValueError, IndexError, UnicodeDecodeError) as e:
+        raise SignError(f"unreadable DER entitlements ({e})") from None
 
 
 def code_resources(bundle):
@@ -462,23 +540,47 @@ def sha256_file(path):
     return h.digest()
 
 
-def verify_app(app, expected=None):
-    """Check every bundle's seal: each file its CodeResources lists has that hash (a nested bundle
-    signed after its parent fails here), the executable's signature seals that CodeResources, and
-    (with EXPECTED, a map of bundle path to entitlements) the signed entitlements. Returns
-    {bundle path: Signature}."""
+def verify_app(app, expected=None, team=None, cert_der=None, rcodesign=None):
+    """Check a signed app, every bundle and dylib in it:
+    - each file its parent's CodeResources lists has that hash (a nested bundle signed after its
+      parent fails here), and the parent lists each nested executable and CodeResources;
+    - the executable's code directory seals its Info.plist, CodeResources and entitlements blobs;
+    - the XML and DER entitlements say the same (and, with EXPECTED, a map of bundle path to
+      entitlements, what was planned); apps and extensions are signed as their bundle id;
+    - all are signed for one team (TEAM, or the app's), with CERT_DER in their CMS signature;
+    - with RCODESIGN, `rcodesign verify` passes for each executable (code page hashes, CMS).
+    Returns {bundle path: Signature}."""
     app = os.path.abspath(app)
-    out = {}
-    for b in discover(app):
-        sig = read_signature(b.executable)
+    bundles = discover(app)
+    sigs = {b.path: read_signature(b.executable) for b in bundles}
+    team = team or sigs[app].team
+    parents = {}
+    for b in bundles:
+        above = [c.path for c in bundles if c.kind != "dylib" and b.path.startswith(c.path + os.sep)]
+        if above:
+            parents.setdefault(max(above, key=len), []).append(b)
+
+    def sealed(slot, data, what):
+        digest = sig.special_slots.get(slot)
+        if not digest or digest != hashlib.new(sig.hash_name, data).digest()[:sig.hash_size]:
+            raise SignError(f"{rel}: the signature does not seal its {what}")
+
+    for b in bundles:
+        sig = sigs[b.path]
         rel = os.path.relpath(b.path, app)
         if not sig.cms:
             raise SignError(f"{rel}: no certificate signature")
+        if cert_der is not None and cert_der not in sig.cms_certs:
+            raise SignError(f"{rel}: the signing certificate is not in its CMS signature")
+        if sig.team != team:
+            raise SignError(f"{rel}: signed for team '{sig.team}', the app for '{team}'")
         if b.kind != "dylib":
+            with open(os.path.join(b.path, "Info.plist"), "rb") as f:
+                sealed(1, f.read(), "Info.plist")
             raw, cr = code_resources(b.path)
-            if sig.special_slots.get(3) != hashlib.new(sig.hash_name, raw).digest()[:sig.hash_size]:
-                raise SignError(f"{rel}: the signature does not seal its _CodeSignature/CodeResources")
-            for name, entry in cr.get("files2", {}).items():
+            sealed(3, raw, "_CodeSignature/CodeResources")
+            files = cr.get("files2", {})
+            for name, entry in files.items():
                 if not isinstance(entry, dict) or "hash2" not in entry:
                     continue
                 f = os.path.join(b.path, name)
@@ -489,16 +591,29 @@ def verify_app(app, expected=None):
                     raise SignError(f"{where}: sealed but missing")
                 if sha256_file(f) != entry["hash2"]:
                     raise SignError(f"{where}: changed after its parent bundle was signed")
+            for child in parents.get(b.path, []):
+                need = [child.executable] + ([] if child.kind == "dylib" else
+                                             [os.path.join(child.path, "_CodeSignature", "CodeResources")])
+                for f in need:
+                    if os.path.relpath(f, b.path) not in files:
+                        raise SignError(f"{os.path.relpath(f, app)}: not sealed by {rel}")
+        if sig.ent_blob is not None:
+            sealed(5, sig.ent_blob, "entitlements blob")
+        if sig.der_blob is not None:
+            sealed(7, sig.der_blob, "DER entitlements blob")
+            if der_entitlements(sig.der_blob) != sig.entitlements:
+                raise SignError(f"{rel}: the DER entitlements differ from the XML ones")
+        elif sig.entitlements:
+            raise SignError(f"{rel}: no DER entitlements (iOS 15 and later need them)")
         if b.needs_profile and sig.identifier != b.bundle_id:
             raise SignError(f"{rel}: signed as {sig.identifier}, its bundle id is {b.bundle_id}")
-        if expected is not None and b.path in expected:
-            want = expected[b.path]
-            if sig.entitlements != want:
-                raise SignError(f"{rel}: signed entitlements {sig.entitlements} differ from {want}")
-            if want and not sig.der_entitlements:
-                raise SignError(f"{rel}: no DER entitlements (iOS 15 and later need them)")
-        out[b.path] = sig
-    return out
+        if expected is not None and b.path in expected and sig.entitlements != expected[b.path]:
+            raise SignError(f"{rel}: signed entitlements {sig.entitlements} differ from {expected[b.path]}")
+        if rcodesign:
+            r = subprocess.run([rcodesign, "verify", b.executable], capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                raise SignError(f"{os.path.relpath(b.executable, app)}: rcodesign verify failed:\n{r.stdout}{r.stderr}")
+    return sigs
 
 
 # --- signing ---------------------------------------------------------------------------------
@@ -599,33 +714,38 @@ def write_ipa(app, ipa):
     """Payload/NAME.app, as Xcode zips it: modes and symlinks kept, a fixed time stamp."""
     tmp = ipa + ".part"
     base = os.path.dirname(app)
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        def add_dir(rel):
-            zi = zipfile.ZipInfo(f"Payload/{rel}/", ZIP_TIME)
-            zi.create_system = 3
-            zi.external_attr = (stat.S_IFDIR | 0o755) << 16 | 0x10
-            z.writestr(zi, b"")
-
-        z.writestr(zipfile.ZipInfo("Payload/", ZIP_TIME), b"")
-        for p, dirs, files in os.walk(app):
-            dirs.sort()
-            rel_dir = os.path.relpath(p, base)
-            add_dir(rel_dir)
-            for name in sorted(files) + sorted(d for d in dirs if os.path.islink(os.path.join(p, d))):
-                fp = os.path.join(p, name)
-                zi = zipfile.ZipInfo(f"Payload/{rel_dir}/{name}", ZIP_TIME)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            def add_dir(rel):
+                zi = zipfile.ZipInfo(f"Payload/{rel}/", ZIP_TIME)
                 zi.create_system = 3
-                st = os.lstat(fp)
-                if stat.S_ISLNK(st.st_mode):
-                    zi.external_attr = (stat.S_IFLNK | 0o755) << 16
-                    z.writestr(zi, os.readlink(fp))
-                else:
-                    zi.external_attr = (stat.S_IFREG | (0o755 if st.st_mode & 0o111 else 0o644)) << 16
-                    zi.compress_type = zipfile.ZIP_DEFLATED
-                    with open(fp, "rb") as f:
-                        z.writestr(zi, f.read())
-            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(p, d))]
-    os.replace(tmp, ipa)
+                zi.external_attr = (stat.S_IFDIR | 0o755) << 16 | 0x10
+                z.writestr(zi, b"")
+
+            z.writestr(zipfile.ZipInfo("Payload/", ZIP_TIME), b"")
+            for p, dirs, files in os.walk(app):
+                dirs.sort()
+                rel_dir = os.path.relpath(p, base)
+                add_dir(rel_dir)
+                for name in sorted(files) + sorted(d for d in dirs if os.path.islink(os.path.join(p, d))):
+                    fp = os.path.join(p, name)
+                    zi = zipfile.ZipInfo(f"Payload/{rel_dir}/{name}", ZIP_TIME)
+                    zi.create_system = 3
+                    st = os.lstat(fp)
+                    if stat.S_ISLNK(st.st_mode):
+                        zi.external_attr = (stat.S_IFLNK | 0o755) << 16
+                        z.writestr(zi, os.readlink(fp))
+                    else:
+                        zi.external_attr = (stat.S_IFREG | (0o755 if st.st_mode & 0o111 else 0o644)) << 16
+                        zi.compress_type = zipfile.ZIP_DEFLATED
+                        with open(fp, "rb") as f:
+                            z.writestr(zi, f.read())
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(p, d))]
+        os.replace(tmp, ipa)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def manifest_plist(bundle_id, version, title, ipa_url, display_image=None, full_size_image=None):
@@ -648,62 +768,95 @@ def app_metadata(info):
     return info["CFBundleIdentifier"], str(info.get("CFBundleShortVersionString", "1.0")), title
 
 
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        make_writable(path)
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def parse_settings(items):
+    out = {}
+    for item in items or []:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            raise SignError(f"--build-setting: expected NAME=VALUE, got '{item}'")
+        out[name] = value
+    return out
+
+
 def sign(a):
     app = os.path.abspath(a.app.rstrip("/"))
     if not app.endswith(".app") or not os.path.isdir(app):
         raise SignError(f"{a.app}: not an .app directory")
+    name = os.path.basename(app)
+    out = os.path.abspath(a.output_dir)
+    real_app, real_out = os.path.realpath(app), os.path.realpath(out)
+    if real_out == os.path.dirname(real_app) or real_out == real_app or real_out.startswith(real_app + os.sep):
+        raise SignError(f"the output directory {a.output_dir} is the app's own directory or inside the app; "
+                        f"choose another one (the signed app would replace or change the input)")
+    ipa_name = a.ipa_name or name[:-len(".app")] + ".ipa"
+    for n in (ipa_name, a.manifest_name):
+        if os.sep in n or n in (".", "..", name):
+            raise SignError(f"'{n}': give a file name, not a path, and not the app's name")
     if a.ipa_url:  # a bad URL fails before signing
         manifest_plist("", "", "", a.ipa_url, a.display_image_url, a.full_size_image_url)
     identity = load_p12(a.p12_file, a.p12_password_file)
     profiles = parse_map(a.profile, "--profile")
     if a.profiles_dir:  # the directory's profiles for the app's bundles; --profile wins
         known = {b.bundle_id for b in discover(app) if b.needs_profile}
-        for name in sorted(os.listdir(a.profiles_dir)):
-            bid = name[:-len(".mobileprovision")]
-            if name.endswith(".mobileprovision") and bid in known:
-                profiles.setdefault(bid, os.path.join(a.profiles_dir, name))
+        for f in sorted(os.listdir(a.profiles_dir)):
+            bid = f[:-len(".mobileprovision")]
+            if f.endswith(".mobileprovision") and bid in known:
+                profiles.setdefault(bid, os.path.join(a.profiles_dir, f))
     entitlements = parse_map(a.entitlements, "--entitlements")
-    settings = dict(item.partition("=")[::2] for item in a.build_setting or [])
+    no_entitlements = set(a.no_entitlements or [])
+    settings = parse_settings(a.build_setting)
     log(f"certificate {serial_hex(identity.cert)} "
         f"({identity.cert.subject.rfc4514_string()}, until {identity.cert.not_valid_after_utc:%Y-%m-%d})")
 
-    # Plan against the input (nothing written yet), then sign a copy.
-    plan(app, identity, profiles, entitlements, set(a.no_entitlements or []), settings)
+    # Everything is checked against the input before anything is written.
+    plan(app, identity, profiles, entitlements, no_entitlements, settings)
 
-    out = os.path.abspath(a.output_dir)
+    # The outputs are made in a staging directory and moved in at the end. Earlier outputs of the
+    # same names go first, so a failed run leaves none of them (no stale .ipa beside nothing).
     os.makedirs(out, exist_ok=True)
-    name = os.path.basename(app)
-    signed = os.path.join(out, name)
-    if os.path.lexists(signed):
-        make_writable(signed)
-        shutil.rmtree(signed)
-    shutil.copytree(app, signed, symlinks=True)
-    make_writable(signed)
-    steps, team = plan(signed, identity, profiles, entitlements, set(a.no_entitlements or []), settings)
-    for b, prof, ents in steps:
-        if prof is not None:
-            log(f"{b.bundle_id}: profile {prof.describe()}")
-    sign_bundles(steps, team, identity, a.rcodesign)
-    sigs = verify_app(signed, {b.path: ents for b, _, ents in steps})
-    log(f"verified {len(sigs)} signed bundles")
-
-    ipa = os.path.join(out, a.ipa_name or name[:-len(".app")] + ".ipa")
-    write_ipa(signed, ipa)
-    bundle_id, version, title = app_metadata(read_info(signed))
-    summary = {"app": signed, "ipa": ipa, "bundle_id": bundle_id, "version": version,
-               "build": str(read_info(signed).get("CFBundleVersion", "")), "team": team,
-               "certificate_serial": serial_hex(identity.cert),
-               "bundles": [{"path": os.path.relpath(b.path, signed), "bundle_id": b.bundle_id, "kind": b.kind,
-                            "profile": prof and {"name": prof.name, "uuid": prof.uuid, "devices": len(prof.devices),
-                                                 "expires": prof.expires.isoformat()},
-                            "entitlements": ents} for b, prof, ents in steps]}
+    targets = {"app": os.path.join(out, name), "ipa": os.path.join(out, ipa_name)}
     if a.ipa_url:
-        mpath = os.path.join(out, a.manifest_name)
-        with open(mpath, "wb") as f:
-            f.write(manifest_plist(bundle_id, version, a.title or title, a.ipa_url,
-                                   a.display_image_url, a.full_size_image_url))
-        summary["manifest"] = mpath
-    log(f"wrote {ipa}" + (f" and {summary['manifest']}" if a.ipa_url else ""))
+        targets["manifest"] = os.path.join(out, a.manifest_name)
+    for path in (*targets.values(), os.path.join(out, a.manifest_name)):
+        remove(path)
+    stage = tempfile.mkdtemp(prefix=".adhoc-sign-", dir=out)
+    try:
+        signed = os.path.join(stage, name)
+        shutil.copytree(app, signed, symlinks=True)
+        make_writable(signed)
+        steps, team = plan(signed, identity, profiles, entitlements, no_entitlements, settings)
+        for b, prof, ents in steps:
+            if prof is not None:
+                log(f"{b.bundle_id}: profile {prof.describe()}")
+        sign_bundles(steps, team, identity, a.rcodesign)
+        sigs = verify_app(signed, {b.path: ents for b, _, ents in steps}, team, identity.cert_der, a.rcodesign)
+        log(f"verified {len(sigs)} signed bundles")
+        write_ipa(signed, os.path.join(stage, ipa_name))
+        info = read_info(signed)
+        bundle_id, version, title = app_metadata(info)
+        if a.ipa_url:
+            with open(os.path.join(stage, a.manifest_name), "wb") as f:
+                f.write(manifest_plist(bundle_id, version, a.title or title, a.ipa_url,
+                                       a.display_image_url, a.full_size_image_url))
+        bundles = [{"path": os.path.relpath(b.path, signed), "bundle_id": b.bundle_id, "kind": b.kind,
+                    "profile": prof and {"name": prof.name, "uuid": prof.uuid, "devices": len(prof.devices),
+                                         "expires": prof.expires.isoformat()},
+                    "entitlements": ents} for b, prof, ents in steps]
+        for path in targets.values():
+            os.replace(os.path.join(stage, os.path.basename(path)), path)
+    finally:
+        remove(stage)
+    summary = {**targets, "bundle_id": bundle_id, "version": version, "build": str(info.get("CFBundleVersion", "")),
+               "team": team, "certificate_serial": serial_hex(identity.cert), "bundles": bundles}
+    log(f"wrote {targets['ipa']}" + (f" and {targets['manifest']}" if a.ipa_url else ""))
     if a.json:
         print(json.dumps(summary, indent=2, default=str))
     return 0
@@ -749,12 +902,7 @@ def select_profile(candidates, bundle_id, cert_der=None, entitlements=None, now=
     fit, rejected = [], []
     for p in candidates:
         try:
-            if p.kind != "ad-hoc":
-                raise SignError(f"a {p.kind} profile")
-            if p.expires <= (now or utcnow()):
-                raise SignError("expired")
-            if cert_der is not None:
-                check_profile(p, cert_der, bundle_id, now)
+            check_profile(p, cert_der, bundle_id, now)
             if entitlements is not None:
                 merge_entitlements(entitlements, p, bundle_id)
             fit.append(p)
@@ -768,18 +916,31 @@ def select_profile(candidates, bundle_id, cert_der=None, entitlements=None, now=
     return fit[0], rejected
 
 
+def get_all(get, path):
+    """Every page of a list: follows links.next, which must stay on the API host."""
+    data = []
+    while path:
+        page = get(path)
+        data += page.get("data", [])
+        nxt = (page.get("links") or {}).get("next")
+        if nxt and not nxt.startswith(ASC_API + "/"):
+            raise SignError(f"App Store Connect sent a next page on another host: {nxt}")
+        path = nxt[len(ASC_API):] if nxt else None
+    return data
+
+
 def fetch_profiles(bundle_ids, out_dir, cert_der=None, entitlements=None, get=None):
     """Download the ACTIVE ad hoc profile of each bundle id to OUT_DIR/<bundle id>.mobileprovision."""
     get = get or asc_get
     entitlements = entitlements or {}
     chosen = {}
     for bid in bundle_ids:
-        found = [b for b in get(f"/v1/bundleIds?filter[identifier]={urllib.parse.quote(bid)}&limit=200")["data"]
+        found = [b for b in get_all(get, f"/v1/bundleIds?filter[identifier]={urllib.parse.quote(bid)}&limit=200")
                  if b["attributes"]["identifier"] == bid]
         if not found:
             raise SignError(f"{bid}: no such bundle id in App Store Connect")
         candidates = []
-        for p in get(f"/v1/bundleIds/{found[0]['id']}/profiles?limit=200")["data"]:
+        for p in get_all(get, f"/v1/bundleIds/{found[0]['id']}/profiles?limit=200"):
             at = p["attributes"]
             if at.get("profileType") != "IOS_APP_ADHOC" or at.get("profileState") != "ACTIVE":
                 continue
@@ -832,7 +993,7 @@ def manifest(a):
 
 def show(a):
     app = os.path.abspath(a.app.rstrip("/"))
-    sigs = verify_app(app)
+    sigs = verify_app(app, rcodesign=a.rcodesign)
     for b in discover(app):
         sig = sigs[b.path]
         rel = os.path.relpath(b.path, app)
@@ -894,14 +1055,25 @@ def main(argv=None):
 
     p = sub.add_parser("show", help="verify a signed .app and print each bundle's entitlements")
     p.add_argument("app")
+    p.add_argument("--rcodesign", default=os.environ.get("RCODESIGN", "rcodesign"))
     p.set_defaults(fn=show)
 
     a = ap.parse_args(argv)
+
+    # SIGTERM and SIGHUP end the run through Python's exceptions, so cleanups run: the key copy
+    # is removed and rcodesign is stopped (subprocess.run kills its child on an exception).
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    old_handlers = {sig: signal.signal(sig, terminate) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         return a.fn(a)
     except SignError as e:
         log(f"error: {e}")
         raise SystemExit(f"adhoc-sign: {e}") from None
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

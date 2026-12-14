@@ -371,6 +371,17 @@ class P12(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
 
+class Ipa(unittest.TestCase):
+    def test_no_part_file_left_on_error(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        write(f"{tmp}/X.app/Info.plist", b"x")
+        with mock.patch.object(s.zipfile.ZipFile, "writestr", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                s.write_ipa(f"{tmp}/X.app", f"{tmp}/X.ipa")
+        self.assertEqual(sorted(os.listdir(tmp)), ["X.app"])
+
+
 class Manifest(unittest.TestCase):
     def test_manifest(self):
         m = plistlib.loads(s.manifest_plist("dev.example.app", "1.2.3", "Example", "https://h.example/a b.ipa"))
@@ -669,9 +680,9 @@ class Signing(unittest.TestCase):
     def test_verify_catches_a_changed_file(self):
         copy = f"{self.tmp}/tamper/Example.app"
         shutil.copytree(f"{self.out}/Example.app", copy, symlinks=True)
-        with open(f"{copy}/PlugIns/Ext.appex/Info.plist", "ab") as f:
+        with open(f"{copy}/PlugIns/Ext.appex/embedded.mobileprovision", "ab") as f:
             f.write(b" ")
-        with self.assertRaisesRegex(s.SignError, "PlugIns/Ext.appex/Info.plist"):
+        with self.assertRaisesRegex(s.SignError, "PlugIns/Ext.appex/embedded.mobileprovision: changed"):
             s.verify_app(copy)
 
     def refuses(self, *args, match, **kw):
@@ -780,7 +791,7 @@ class Verify(unittest.TestCase):
         cls.ents = {s.os.path.abspath(cls.app): s.merge_entitlements(
             APP_ENTITLEMENTS, s.Profile.load(f"{cls.tmp}/in/profiles/dev.example.app.mobileprovision"),
             "dev.example.app")}
-        cls.real_read = s.read_signature
+        cls.real_read = staticmethod(s.read_signature)
 
     @classmethod
     def tearDownClass(cls):
@@ -872,7 +883,7 @@ class Interrupted(unittest.TestCase):
         write(f"{tmp}/in/profiles/dev.example.app.mobileprovision", make_profile("dev.example.app"))
         write(f"{tmp}/in/profiles/dev.example.app.Ext.mobileprovision", make_profile("dev.example.app.Ext"))
         slow = f"{tmp}/bin/rcodesign"
-        write(slow, f"#!/bin/sh\ntouch {tmp}/started\nexec sleep 60\n")
+        write(slow, f"#!/bin/sh\necho $$ > {tmp}/started.tmp && mv {tmp}/started.tmp {tmp}/started\nexec sleep 60\n")
         os.chmod(slow, 0o755)
         for d in ("tmpdir", "run"):
             os.mkdir(f"{tmp}/{d}", 0o700)
@@ -902,11 +913,9 @@ class Interrupted(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertEqual([f for d in ("tmpdir", "run") for f in os.listdir(f"{tmp}/{d}")], [], sig)
             self.assertFalse(os.path.exists(f"{tmp}/out/Example.ipa"))
-            r = subprocess.run(["pgrep", "-f", f"sleep 60"], capture_output=True, text=True, check=False)
-            # the rcodesign child is gone with its parent (a pgrep miss is fine; a hit must not be ours)
-            for pid in r.stdout.split():
-                with open(f"/proc/{pid}/cmdline", "rb") as f:
-                    self.assertNotIn(tmp.encode(), f.read())
+            # the rcodesign child was stopped and reaped too
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(read(f"{tmp}/started")), 0)
 
 
 if __name__ == "__main__":
