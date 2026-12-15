@@ -1502,7 +1502,13 @@ class Build:
                 cmd += ["--app-icon", icon]
             cmd += ["--compile", wrap] + self.assets
             log("  actool")
-            self.run(cmd)
+            out = self.run(cmd)
+            # run() shows a command's output only when it fails (or with XCBUILD_VERBOSE): pass
+            # actool's warnings on (AssetKit's, a fill color it can't read, say; the assets the
+            # Linux actool skips) so a build that succeeds still shows them
+            for line in out.splitlines():
+                if ": warning:" in line:
+                    print(line, file=sys.stderr, flush=True)
             if os.path.exists(partial):
                 self.partial_plist = plistlib.load(open(partial, "rb"))
         for sb in self.storyboards:

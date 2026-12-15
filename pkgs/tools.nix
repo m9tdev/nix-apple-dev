@@ -79,14 +79,19 @@
     product = "actool";
     # AssetKit from m9tdev/AssetKit: upstream's omarchy/mac-icon (macOS Icon
     # Composer layout, automatic-gradient fills, exact bytes-per-row so 29pt
-    # iOS app icons don't render sheared) merged with upstream main. The
+    # iOS app icons don't render sheared) merged with upstream main, plus
+    # Icon Composer's extended color spaces (an extended-srgb background
+    # otherwise came out white). The
     # 09875cc that omarchy-apple-dev pins lacks the macOS layout: macOS shows
     # the generic icon for an .icon app icon. Back to upstream's pin once
     # omarchy-apple-dev moves to one that has it.
+    # patches/actool-print-warnings.patch: actool prints AssetKit's warnings
+    # (a fill color it can't read, say) on stderr; upstream drops them.
+    patches = [ ../patches/actool-print-warnings.patch ];
     postPatch = ''
       substituteInPlace tools/darwin-tools/Package.swift --replace-fail \
         '.package(url: "https://github.com/joshuaswarren/AssetKit", revision: "09875ccce71e15244aa4910546e1f6afb6ef71d9")' \
-        '.package(url: "https://github.com/m9tdev/AssetKit", revision: "b8971f0377986674b9b9623d2742b123a4421c32")'
+        '.package(url: "https://github.com/m9tdev/AssetKit", revision: "fab229a8f6807f818c4c9ce978afd1a7666d41d1")'
     '';
     # AssetKit runs these through PATH: rsvg-convert (SVG, Icon Composer
     # layers), pdfinfo/pdftocairo (PDF), heif-convert (HEIC; libheif 1.16

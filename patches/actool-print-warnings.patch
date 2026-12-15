@@ -1,0 +1,18 @@
+--- a/tools/darwin-tools/Sources/actool/main.swift
++++ b/tools/darwin-tools/Sources/actool/main.swift
+@@ -143,6 +143,15 @@
+         platform: option("--platform") ?? "iphoneos")
+     .compile(catalog: source, appIconName: appIcon, iconComposer: iconComposer,
+              alternateIconComposers: alternateIconComposers)
++// AssetKit's warnings (an Icon Composer fill color it can't read, a duplicate
++// rendition key) go to stderr, one line each in actool's form, so a build log
++// shows them and the stdout a build system reads stays as it was. An .icon's
++// warning names the .icon as it was given.
++let iconInputs = ([iconComposer].compactMap { $0 } + alternateIconComposers).map(\.directory)
++for warning in result.warnings {
++    let path = iconInputs.first { $0.lastPathComponent == warning.path }?.path ?? warning.path
++    FileHandle.standardError.write(Data("\(path): warning: \(warning.message)\n".utf8))
++}
+ var outputs: [URL] = []
+ if result.renditionCount > 0 {
+     // actool 27.0 writes no Assets.car when no rendition survives; an empty car stalls App Store processing.

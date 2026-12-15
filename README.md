@@ -314,11 +314,13 @@ npx one dev --host 0.0.0.0 --port 8081      # or: npx expo start / npx react-nat
 - Update a SwiftPM lock: resolve the package inside `apple-dev`, then run
   `scripts/swiftpm-lock.py .build/workspace-state.json > pkgs/locks/NAME.json`.
 - `actool` builds against [m9tdev/AssetKit](https://github.com/m9tdev/AssetKit) at
-  b8971f0, upstream's `omarchy/mac-icon` merged with upstream `main`. It has the
+  fab229a, upstream's `omarchy/mac-icon` merged with upstream `main`. It has the
   macOS Icon Composer layout (without it macOS shows the generic app icon for an
   `.icon`), the exact bitmap bytes-per-row (upstream #4: 29pt iOS app icons no
-  longer render sheared) and Icon Composer `automatic-gradient` fills (upstream
-  #6). The `09875cc` that omarchy-apple-dev pins lacks the macOS layout; back to
+  longer render sheared), Icon Composer `automatic-gradient` fills (upstream
+  #6), and Icon Composer's extended color spaces (`extended-srgb`, the default
+  of its color picker, `extended-linear-srgb` and `extended-gray`), with a
+  warning for a fill color it can't read. The `09875cc` that omarchy-apple-dev pins lacks the macOS layout; back to
   upstream's pin once it moves to one that has it.
 - The Linux iOS toolchain is x86_64-linux only. The independent `sim-lease`
   simulator package (with private `simslim` support) is aarch64-darwin only; see
