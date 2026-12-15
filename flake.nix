@@ -306,6 +306,14 @@
               xcbuild
               adhoc-sign
               ;
+            # An Icon Composer icon with an extended-srgb background (what Icon
+            # Composer's color picker writes) keeps its color in the home-screen PNG.
+            actool-icon-colors =
+              pkgs.runCommand "actool-icon-colors" { nativeBuildInputs = [ pkgs.python3 ]; }
+                ''
+                  python3 ${./tests/actool-icon-colors.py} ${p.actool}/bin/actool
+                  touch $out
+                '';
             # Entitlements merge, profile checks, nested signing with rcodesign on Mach-O
             # files linked here (clang and ld64.lld, no SDK), the .ipa and the manifest.
             adhoc-sign-tests =
