@@ -85,6 +85,9 @@
     # 09875cc that omarchy-apple-dev pins lacks the macOS layout: macOS shows
     # the generic icon for an .icon app icon. Back to upstream's pin once
     # omarchy-apple-dev moves to one that has it.
+    # patches/actool-print-warnings.patch: actool prints AssetKit's warnings
+    # (a fill color it can't read, say) on stderr; upstream drops them.
+    patches = [ ../patches/actool-print-warnings.patch ];
     postPatch = ''
       substituteInPlace tools/darwin-tools/Package.swift --replace-fail \
         '.package(url: "https://github.com/joshuaswarren/AssetKit", revision: "09875ccce71e15244aa4910546e1f6afb6ef71d9")' \

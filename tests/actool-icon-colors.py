@@ -2,7 +2,8 @@
 # actool compiles an Icon Composer icon whose background is an automatic
 # gradient in extended-srgb, the space Icon Composer's color picker writes:
 # the home-screen PNG shows that blue where the background shows, not the
-# white of a fill actool could not read.
+# white of a fill actool could not read. A color it can't read compiles with
+# a warning on stderr.
 #
 # usage: actool-icon-colors.py ACTOOL
 import os
@@ -14,6 +15,7 @@ import zlib
 
 actool = sys.argv[1]
 
+GOOD_FILL = "extended-srgb:0.00000,0.47843,1.00000,1.00000"
 ICON_JSON = """{
   "fill" : { "automatic-gradient" : "extended-srgb:0.00000,0.47843,1.00000,1.00000" },
   "groups" : [ { "layers" : [ { "image-name" : "circle.png", "name" : "circle" } ] } ],
@@ -73,17 +75,27 @@ def png_rgba(path):
     return width, rows
 
 
-with tempfile.TemporaryDirectory() as tmp:
+def compile_icon(tmp, fill):
+    """Compiles an AppIcon.icon with this background fill: the result, and the out folder."""
     icon = os.path.join(tmp, "AppIcon.icon")
     os.makedirs(os.path.join(icon, "Assets"))
-    open(os.path.join(icon, "icon.json"), "w").write(ICON_JSON)
+    open(os.path.join(icon, "icon.json"), "w").write(ICON_JSON.replace(GOOD_FILL, fill))
     open(os.path.join(icon, "Assets", "circle.png"), "wb").write(CIRCLE)
     out = os.path.join(tmp, "out")
     os.makedirs(out)
-    subprocess.run([actool, "--platform", "iphoneos", "--minimum-deployment-target", "17.0",
-                    "--target-device", "iphone", "--app-icon", "AppIcon",
-                    "--output-partial-info-plist", os.path.join(tmp, "partial.plist"),
-                    "--compile", out, icon], check=True, stdout=subprocess.DEVNULL)
+    result = subprocess.run([actool, "--platform", "iphoneos", "--minimum-deployment-target", "17.0",
+                             "--target-device", "iphone", "--app-icon", "AppIcon",
+                             "--output-partial-info-plist", os.path.join(tmp, "partial.plist"),
+                             "--compile", out, icon], capture_output=True, text=True)
+    return result, icon, out
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    result, icon, out = compile_icon(tmp, GOOD_FILL)
+    if result.returncode != 0:
+        sys.exit("actool failed:\n" + result.stdout + result.stderr)
+    if "warning" in result.stderr:
+        sys.exit("a warning for a color it reads:\n" + result.stderr)
     width, rows = png_rgba(os.path.join(out, "AppIcon60x60@2x.png"))
     assert width == 120, width
     # left edge, middle row: the background (the circle covers the center)
@@ -91,4 +103,18 @@ with tempfile.TemporaryDirectory() as tmp:
     print("background pixel: %d,%d,%d,%d" % (r, g, b, a))
     if not (a == 255 and b > 200 and r < 100 and b - g > 40):
         sys.exit("the background is not the icon's extended-srgb blue: actool dropped its fill")
-    print("ok")
+
+# A background color in a space nobody reads: the icon still compiles (as with
+# Xcode, which falls back too), and actool says so on stderr.
+with tempfile.TemporaryDirectory() as tmp:
+    bad = "cmyk:0.10000,0.20000,0.30000,0.40000"
+    result, icon, out = compile_icon(tmp, bad)
+    print("cmyk background: exit %d, stderr: %s" % (result.returncode, result.stderr.strip()))
+    if result.returncode != 0:
+        sys.exit("actool failed on an unreadable color; it should warn and go on")
+    expected = '%s: warning: icon.json: can\'t read the color "%s"; its fill is left out' % (icon, bad)
+    if expected not in result.stderr.splitlines():
+        sys.exit("no warning for the unreadable color; expected on stderr:\n" + expected)
+    if "warning" in result.stdout:
+        sys.exit("the warning went to stdout, which build systems read")
+print("ok")

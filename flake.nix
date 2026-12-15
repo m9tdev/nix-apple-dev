@@ -307,7 +307,8 @@
               adhoc-sign
               ;
             # An Icon Composer icon with an extended-srgb background (what Icon
-            # Composer's color picker writes) keeps its color in the home-screen PNG.
+            # Composer's color picker writes) keeps its color in the home-screen PNG;
+            # one with a color actool can't read compiles with a warning on stderr.
             actool-icon-colors =
               pkgs.runCommand "actool-icon-colors" { nativeBuildInputs = [ pkgs.python3 ]; }
                 ''
