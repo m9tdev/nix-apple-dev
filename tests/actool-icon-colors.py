@@ -104,8 +104,10 @@ with tempfile.TemporaryDirectory() as tmp:
     if not (a == 255 and b > 200 and r < 100 and b - g > 40):
         sys.exit("the background is not the icon's extended-srgb blue: actool dropped its fill")
 
-# A background color in a space nobody reads: the icon still compiles (as with
-# Xcode, which falls back too), and actool says so on stderr.
+# A background color in a space AssetKit doesn't read: actool compiles the icon
+# without that fill, exits 0 and says so on stderr. (What Xcode's actool does
+# with such a color is not checked here.) Its stdout is only the usual list of
+# outputs: the warning stays out of what build systems read.
 with tempfile.TemporaryDirectory() as tmp:
     bad = "cmyk:0.10000,0.20000,0.30000,0.40000"
     result, icon, out = compile_icon(tmp, bad)
@@ -115,6 +117,9 @@ with tempfile.TemporaryDirectory() as tmp:
     expected = '%s: warning: icon.json: can\'t read the color "%s"; its fill is left out' % (icon, bad)
     if expected not in result.stderr.splitlines():
         sys.exit("no warning for the unreadable color; expected on stderr:\n" + expected)
-    if "warning" in result.stdout:
-        sys.exit("the warning went to stdout, which build systems read")
+    outputs = [os.path.join(out, "Assets.car"), os.path.join(out, "AppIcon60x60@2x.png"),
+               os.path.join(tmp, "partial.plist")]
+    expected_stdout = "/* com.apple.actool.compilation-results */\n" + "".join(p + "\n" for p in outputs) + "\n"
+    if result.stdout != expected_stdout:
+        sys.exit("actool's stdout is not just its outputs:\n" + result.stdout)
 print("ok")

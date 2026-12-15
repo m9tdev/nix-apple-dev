@@ -1,5 +1,5 @@
 """Unit tests for xcbuild.py: build settings like Xcode, header maps clang can read."""
-import ipaddress, json, os, plistlib, shutil, signal, struct, subprocess, sys, tempfile, time, types, unittest
+import io, ipaddress, json, os, plistlib, shutil, signal, struct, subprocess, sys, tempfile, time, types, unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xcbuild as x
@@ -748,6 +748,33 @@ class AppTargets(unittest.TestCase):
                 b.compile_assets(t, s, os.path.join(root, "App.app"))
                 cmd = b.cmds[0]
                 self.assertEqual(cmd[cmd.index("--platform") + 1], platform)
+
+    def test_actool_warnings_shown(self):
+        # actool succeeds with a warning on stderr (AssetKit's) and one in its stdout warnings
+        # section: both reach the build log's stderr, and nothing else of its output does
+        with tempfile.TemporaryDirectory() as root:
+            b = make_app_build(root, "iphoneos")
+            del b.run  # the real run(): it shows output only when the command fails
+            actool = os.path.join(b.devdir, "Platforms/iPhoneOS.platform/Developer/usr/bin/actool")
+            os.makedirs(os.path.dirname(actool), exist_ok=True)
+            write(actool, "#!/bin/sh\n"
+                          "echo '/* com.apple.actool.document.warnings */'\n"
+                          "echo '/src/A.xcassets:./Old.imageset: warning: skipped by the Linux actool: old'\n"
+                          "echo '/src/app.icon: warning: icon.json: can'\\''t read the color \"cmyk:1,0,0,0\"' >&2\n"
+                          "echo '/* com.apple.actool.compilation-results */'\n"
+                          "echo '/out/Assets.car'\n")
+            os.chmod(actool, 0o755)
+            t = b.targets["App"]
+            s = b.settings(t)
+            b.assets, b.storyboards = [os.path.join(root, "A.xcassets")], []
+            err = io.StringIO()
+            with mock.patch.object(x, "VERBOSE", False), mock.patch.object(sys, "stderr", err), \
+                    mock.patch.object(x, "log"):
+                b.compile_assets(t, s, os.path.join(root, "App.app"))
+            self.assertEqual(err.getvalue().splitlines(), [
+                "/src/A.xcassets:./Old.imageset: warning: skipped by the Linux actool: old",
+                '/src/app.icon: warning: icon.json: can\'t read the color "cmyk:1,0,0,0"',
+            ])
 
     def test_swiftmodule_name(self):
         for platform, mod in (("iphonesimulator", "arm64-apple-ios-simulator.swiftmodule"),
