@@ -136,7 +136,8 @@ swiftPackages.stdenv.mkDerivation (
 
     buildPhase = ''
       runHook preBuild
-      swift build ${lib.escapeShellArgs flags}
+      # as many jobs as Nix's `cores` allows; SwiftPM alone takes every CPU
+      swift build -j "$NIX_BUILD_CORES" ${lib.escapeShellArgs flags}
       runHook postBuild
     '';
 
