@@ -88,7 +88,7 @@
     postPatch = ''
       substituteInPlace tools/darwin-tools/Package.swift --replace-fail \
         '.package(url: "https://github.com/joshuaswarren/AssetKit", revision: "09875ccce71e15244aa4910546e1f6afb6ef71d9")' \
-        '.package(url: "https://github.com/m9tdev/AssetKit", revision: "efe1624230eac48e73b682ea408dacd05f1d4cef")'
+        '.package(url: "https://github.com/m9tdev/AssetKit", revision: "fab229a8f6807f818c4c9ce978afd1a7666d41d1")'
     '';
     # AssetKit runs these through PATH: rsvg-convert (SVG, Icon Composer
     # layers), pdfinfo/pdftocairo (PDF), heif-convert (HEIC; libheif 1.16
